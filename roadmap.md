@@ -1,0 +1,27 @@
+- [x] L1 sign-in, roles, security
+- [x] L3 app shell and design
+- [x] L2 secure dueday-api connection, operation checks, and error handling
+- [x] L2 cached read helper and corrected shell summary fields
+- [x] L2 owner-only /debug connection checks
+- [x] L2 automated security checks and signed-in permission/timeout verification
+- [x] L2 live summary acceptance: observed ₹11,67,042 and two waiting reminders.
+- [x] L4 Today and run-now flow implemented (run left untriggered to preserve workbook).
+- [x] L5 Approvals, draft comparison, individual approve/reject implemented; both outcomes verified with isolated replies.
+- [x] L6 Invoices, filters and detail sheet
+- [x] L7 Needs attention and exceptions
+- [x] L8 Weekly summary
+- [x] L9 Buyers and buyer profile
+- [x] L10 Audit trail
+- [x] L11 Owner user management and invitations implemented; owner list verified live.
+- [x] L12 basic security scan (no findings), 57 passing tests, sandbox check and 360px/laptop populated-screen checks.
+- [ ] Live acceptance for draft/invoices/exceptions/buyers/buyer/activity: n8n inconsistently returns unexpected replies; team must restore valid read envelopes.
+- [x] Live approve/reject rehearsal closed by owner decision: both waiting drafts stay untouched; outcomes verified with isolated replies only.
+- [ ] Invitation delivery acceptance: waiting for an approved recipient; no invitation emailed during checks.
+- [x] Final deep security scan ran on the saved implementation: all five scanners complete, no findings, but every scanner is flagged not up to date — re-scan after any further change before security sign-off.
+
+- [x] B1 brand kit, B2 sign-in redesign, B3 Dashboards (Buyers board live read still depends on n8n buyers view)
+- [x] R1 serialize and deduplicate DueDay requests, patient read retries, and five-minute foreground-only caching.
+- [x] R1 current-screen manual refresh, patient loading, decision lock and uncertain-outcome reconciliation.
+- [x] R1 diagnostics; 83 automated tests pass; signed-in live summary observed ₹11,67,042; intercepted browser checks verify concurrency one, no focus/reconnect calls, refresh cooldown, one decision on double-click, blocked navigation, one reconciliation read, and no mobile overflow. Live drafts untouched.
+- [ ] R1 Part 2: n8n owner must enable Google Sheets node retries and replace nine reads with batchGet; supplied replacement script is not attached here and no workflow changes were made.
+- [x] Offline public demo: verified bundled matching figures, 57 invoices, two pending drafts, three exceptions, buyer profiles and all four boards; local approve/reject/run flows make zero live calls. Live opt-in retains ?live=1 through sign-in/navigation and loads real Today with one read only. 96 automated tests pass; desktop/360px flows verified; no live decisions or run triggered.

@@ -1,0 +1,13 @@
+import { useDueday } from '@/lib/use-dueday';
+import type { Invoice, ExceptionItem } from '@/lib/dueday-model';
+import { PageScaffold } from './PageScaffold';
+import { DuedayReadState, EmptyState } from './DuedayReadState';
+import { InvoiceList } from './InvoiceList';
+export function ExceptionsList({ items }: { items: ExceptionItem[] }) { return <div className="divide-y divide-border">{items.map((item, index) => <article key={item.exception_id ?? index} className="space-y-2 py-4"><div className="flex flex-wrap justify-between gap-2"><span className="rounded-full bg-amber px-2 py-1 text-xs text-amber-foreground">{item.type_label}</span><span className="num font-semibold">{item.amount_held_text}</span></div><h3 className="font-medium">{item.buyer_name}</h3><p className="num text-xs text-muted-foreground">{item.invoice_id} · {item.owner} · {item.opened_text}</p><p className="text-sm text-muted-foreground">{item.note}</p></article>)}</div>; }
+export function AttentionContent() {
+  const invoices = useDueday<{ items: Invoice[] }>('invoices');
+  const exceptions = useDueday<{ items: ExceptionItem[] }>('exceptions', undefined, invoices.isSuccess && !invoices.isFetching);
+  const items = invoices.data?.ok ? invoices.data.items ?? [] : [];
+  const exceptionItems = exceptions.data?.ok ? exceptions.data.items ?? [] : [];
+  return <PageScaffold title="Needs attention" money><DuedayReadState pending={invoices.isPending} error={invoices.error} hasData={!!invoices.data} note={invoices.refreshNote} retry={invoices.refetch}>{[['your_call', 'Needs your call', 'DueDay will not send a routine reminder here. Call or write to the buyer yourself.'], ['on_hold', 'On hold', 'Reminders are paused while this is open.']].map(([group, title, hint]) => <section key={group} className="border-b border-border pb-5"><h2 className="text-lg font-semibold">{title}</h2><p className="mt-2 text-xs text-muted-foreground">{hint}</p>{items.some(item => item.group === group) ? <InvoiceList items={items.filter(item => item.group === group)} /> : <EmptyState>Nothing here.</EmptyState>}</section>)}</DuedayReadState><section><h2 className="text-lg font-semibold">Open exceptions</h2><DuedayReadState pending={exceptions.isPending} error={exceptions.error} hasData={!!exceptions.data} note={exceptions.refreshNote} retry={exceptions.refetch}>{exceptionItems.length ? <ExceptionsList items={exceptionItems} /> : <EmptyState>No open exceptions.</EmptyState>}</DuedayReadState></section><p className="text-xs text-muted-foreground">Resolving exceptions in the app is coming next. For now, update the Exceptions sheet.</p></PageScaffold>;
+}

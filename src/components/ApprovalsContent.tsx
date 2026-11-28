@@ -1,0 +1,12 @@
+import { Link } from '@tanstack/react-router';
+import { useDueday } from '@/lib/use-dueday';
+import type { QueueItem } from '@/lib/dueday-model';
+import { PageScaffold } from './PageScaffold';
+import { DuedayReadState, EmptyState } from './DuedayReadState';
+import { StatusChip } from './StatusChip';
+import { ArrowRight } from 'lucide-react';
+export function ApprovalsContent() {
+  const query = useDueday<{ waiting: QueueItem[]; decided: QueueItem[] }>('approvals');
+  const data = query.data?.ok ? query.data : null;
+  return <PageScaffold title="Approvals" money><p className="text-xs text-muted-foreground">Test inbox only</p><DuedayReadState pending={query.isPending} error={query.error} hasData={!!data} note={query.refreshNote} retry={query.refetch}>{data && <>{!data.waiting?.length && <EmptyState>Nothing waiting for approval.</EmptyState>}<div className="space-y-3">{data.waiting?.map(item => <Link key={item.action_key} to="/approvals/$key" params={{ key: item.action_key }} className="block rounded-2xl bg-card p-5 shadow-card transition-shadow hover:shadow-md"><div className="flex items-start justify-between gap-3"><h2 className="min-w-0 font-semibold">{item.buyer_name}</h2><span className="num shrink-0 font-semibold">{item.amount_text}</span></div><p className="num mt-2 text-sm text-muted-foreground">{item.invoice_id} · {item.overdue_text}</p><div className="mt-4 flex flex-wrap items-center gap-2"><span className="rounded-full bg-info px-2 py-1 text-xs text-info-foreground">{item.style_label}</span><span className="text-xs text-muted-foreground">{item.segment_label}</span><ArrowRight className="ml-auto size-4 text-primary" /></div></Link>)}</div><details className="border-t border-border pt-4"><summary className="cursor-pointer font-semibold">Decided</summary><div className="mt-4 divide-y divide-border">{data.decided?.map(item => <Link key={item.action_key} to="/approvals/$key" params={{ key: item.action_key }} className="block space-y-2 py-4"><div className="flex flex-wrap justify-between gap-2"><span className="font-medium">{item.buyer_name}</span><StatusChip status={item.status} label={item.status_label} /></div><p className="num text-sm text-muted-foreground">{item.invoice_id} · {item.approver} · {item.approved_at_text}</p></Link>)}{!data.decided?.length && <EmptyState>No decisions yet.</EmptyState>}</div></details></>}</DuedayReadState></PageScaffold>;
+}
