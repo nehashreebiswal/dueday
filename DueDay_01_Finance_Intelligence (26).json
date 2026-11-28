@@ -1,0 +1,3391 @@
+{
+  "name": "DueDay_01_Finance_Intelligence",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "\n// DueDay Finance Calculation Engine v1\n// Deterministic calculations only. No emails are sent.\n\nconst getRows = (nodeName) =>\n  $(nodeName).all().map(item => item.json);\n\nconst settingsRows = getRows('02_Extract_Settings');\nconst buyers = getRows('03_Extract_Buyers');\nconst invoices = getRows('04_Extract_Invoices');\nconst payments = getRows('05_Extract_Payments');\nconst communications = getRows('06_Extract_Comm_History');\nconst exceptions = getRows('07_Extract_Exceptions');\n\n// Read key-value settings\nconst settings = {};\nfor (const row of settingsRows) {\n  if (row.key !== undefined) settings[row.key] = row.value;\n}\n\nconst asOfDate = String(settings.as_of_date || '').slice(0, 10);\nconst recentContactDays = Number(settings.recent_contact_days || 3);\nconst exceptionOwner = settings.default_exception_owner || '';\n\n// Date helpers: use UTC to avoid timezone differences\nfunction validDate(value) {\n  if (!value) return null;\n  const d = new Date(String(value).slice(0, 10) + 'T00:00:00Z');\n  return Number.isNaN(d.getTime()) ? null : d;\n}\n\nfunction daysBetween(from, to) {\n  return Math.floor((to - from) / 86400000);\n}\n\nconst referenceDate = validDate(asOfDate);\nif (!referenceDate) {\n  throw new Error('Invalid or missing Settings.as_of_date');\n}\n\n// Index buyers\nconst buyerMap = new Map(\n  buyers.map(b => [String(b.buyer_id), b])\n);\n\n// Index historical payments by buyer\nconst historicalPayments = new Map();\n\nfor (const p of payments) {\n  const buyerId = String(p.buyer_id || '');\n  if (!historicalPayments.has(buyerId)) {\n    historicalPayments.set(buyerId, []);\n  }\n  historicalPayments.get(buyerId).push(p);\n}\n\n// Index communications by invoice\nconst commMap = new Map();\n\nfor (const c of communications) {\n  const invoiceId = String(c.invoice_id || '');\n  if (!commMap.has(invoiceId)) commMap.set(invoiceId, []);\n  commMap.get(invoiceId).push(c);\n}\n\n// Index active exceptions by invoice\nconst exceptionMap = new Map();\n\nfor (const e of exceptions) {\n  if (String(e.status || '').toUpperCase() !== 'OPEN') continue;\n  const invoiceId = String(e.invoice_id || '');\n  if (!exceptionMap.has(invoiceId)) exceptionMap.set(invoiceId, []);\n  exceptionMap.get(invoiceId).push(e);\n}\n\n// Only matched payments for the exact current invoice\nconst currentPayments = new Map();\n\nfor (const p of payments) {\n  const invoiceId = String(p.invoice_id || '');\n  const paymentDate = validDate(p.payment_date);\n  const isMatched = String(p.matched || '').trim().toUpperCase() === 'Y';\n\n  if (!invoiceId || !paymentDate || paymentDate > referenceDate) continue;\n  if (!isMatched) continue;\n\n  if (!currentPayments.has(invoiceId)) currentPayments.set(invoiceId, []);\n  currentPayments.get(invoiceId).push(p);\n}\n\nconst output = [];\n\nfor (const invoice of invoices) {\n  const invoiceId = String(invoice.invoice_id || '');\n  const buyerId = String(invoice.buyer_id || '');\n  const buyer = buyerMap.get(buyerId);\n\n  const dueDate = validDate(invoice.due_date);\n  const invoiceDate = validDate(invoice.invoice_date);\n\n  const amount = Number(invoice.amount || 0);\n  const credits = Number(invoice.credit_adjustment || 0);\n  const charges = Number(invoice.approved_charges || 0);\n\n  const exactPayments = currentPayments.get(invoiceId) || [];\n  const matchedPaymentTotal = exactPayments.reduce(\n    (sum, p) => sum + Number(p.amount || 0), 0\n  );\n\n  const grossAmount = amount + charges - credits;\nconst paidToDate = Number(invoice.paid_to_date || 0);\nconst outstanding = Math.max(0, grossAmount - paidToDate);\n\n  const daysOverdue = dueDate\n    ? Math.max(0, daysBetween(dueDate, referenceDate))\n    : null;\n\n  const daysUntilDue = dueDate\n    ? Math.max(0, daysBetween(referenceDate, dueDate))\n    : null;\n\n  const historical = historicalPayments.get(buyerId) || [];\n  const historicalTotal = historical.reduce(\n    (sum, p) => sum + Number(p.amount || 0), 0\n  );\n\n  const historicalDates = historical\n    .map(p => validDate(p.payment_date))\n    .filter(Boolean)\n    .sort((a, b) => b - a);\n\n  const historicalMatchedCount = historical.filter(\n    p => String(p.matched || '').trim().toUpperCase() === 'Y'\n  ).length;\n\n  const latestHistoricalPayment = historicalDates.length\n    ? historicalDates[0].toISOString().slice(0, 10)\n    : null;\n\n  const invoiceComms = (commMap.get(invoiceId) || [])\n    .slice()\n    .sort((a, b) =>\n      String(b.contact_date || '').localeCompare(String(a.contact_date || ''))\n    );\n\n  const latestComm = invoiceComms[0] || null;\n  const latestContactDate = latestComm\n    ? validDate(latestComm.contact_date)\n    : null;\n\n  const daysSinceContact = latestContactDate\n    ? daysBetween(latestContactDate, referenceDate)\n    : null;\n\n  const recentContact = daysSinceContact !== null &&\n    daysSinceContact >= 0 &&\n    daysSinceContact <= recentContactDays;\n\n  const promiseDate = latestComm\n    ? validDate(latestComm.promise_date)\n    : null;\n\n  const buyerResponse = latestComm\n    ? String(latestComm.buyer_response || '').toUpperCase()\n    : '';\n\n  const promiseStatus =\n    buyerResponse === 'PAYMENT_PROMISE' && promiseDate\n      ? (promiseDate >= referenceDate ? 'MONITOR' : 'PROMISE_DATE_PASSED')\n      : buyerResponse === 'BROKEN_PROMISE'\n        ? 'BROKEN_PROMISE_RECORDED'\n        : 'NO_CURRENT_PROMISE';\n\n  const openExceptions = exceptionMap.get(invoiceId) || [];\n  const hasDispute = openExceptions.some(\n    e => String(e.type || '').toUpperCase() === 'DISPUTE'\n  );\n  const hasBrokenPromiseException = openExceptions.some(\n    e => String(e.type || '').toUpperCase() === 'BROKEN_PROMISE'\n  );\n\n  const isOpen = String(invoice.invoice_status || '').toUpperCase() === 'OPEN';\n\n  let financeStatus = 'OPEN';\n  if (!isOpen) financeStatus = 'NOT_OPEN';\n  else if (outstanding <= 0) financeStatus = 'SETTLED';\n  else if (!dueDate || !buyer || amount <= 0) financeStatus = 'DATA_REVIEW';\n\n  let ageingBucket = 'NOT_DUE';\n  if (daysOverdue !== null && daysOverdue > 0) {\n    if (daysOverdue <= 7) ageingBucket = '1-7_DAYS';\n    else if (daysOverdue <= 21) ageingBucket = '8-21_DAYS';\n    else if (daysOverdue <= 45) ageingBucket = '22-45_DAYS';\n    else ageingBucket = '46+_DAYS';\n  } else if (daysOverdue === 0) {\n    ageingBucket = 'DUE_TODAY';\n  }\n\n  const dataWarnings = [];\n  if (!buyer) dataWarnings.push('BUYER_NOT_FOUND');\n  if (!dueDate) dataWarnings.push('INVALID_OR_MISSING_DUE_DATE');\n  if (amount <= 0) dataWarnings.push('INVALID_INVOICE_AMOUNT');\n  if (matchedPaymentTotal > grossAmount) {\n    dataWarnings.push('MATCHED_PAYMENT_EXCEEDS_INVOICE_VALUE');\n  }\n\n  output.push({\n    json: {\n      invoice_id: invoiceId,\n      buyer_id: buyerId,\n      buyer_name: buyer?.buyer_name || null,\n      contact_name: buyer?.contact_name || null,\n      contact_email: buyer?.contact_email || null,\n      segment: buyer?.segment || null,\n      importance: buyer?.importance || null,\n      preferred_channel: buyer?.preferred_channel || null,\n\n      invoice_date: invoice.invoice_date,\n      due_date: invoice.due_date,\n      invoice_status: invoice.invoice_status,\n      currency: invoice.currency || settings.currency || 'INR',\n\n      invoice_amount: amount,\n      approved_charges: charges,\n      credit_adjustment: credits,\n      matched_payments_for_this_invoice: matchedPaymentTotal,\n      outstanding_amount: outstanding,\n\n      as_of_date: asOfDate,\n      days_overdue: daysOverdue,\n      days_until_due: daysUntilDue,\n      ageing_bucket: ageingBucket,\n      finance_status: financeStatus,\n\n      historical_payment_record_count: historical.length,\n      historical_matched_payment_count: historicalMatchedCount,\n      historical_payment_total: historicalTotal,\n      latest_historical_payment_date: latestHistoricalPayment,\n      historical_average_payment_amount: historical.length\n        ? Number((historicalTotal / historical.length).toFixed(2))\n        : null,\n      historical_days_delayed: null,\n      historical_days_delayed_note:\n        'Not recalculated: historical invoice due dates are not supplied in the Payments sheet.',\n\n      latest_contact_date: latestComm?.contact_date || null,\n      days_since_latest_contact: daysSinceContact,\n      recent_contact_suppression: recentContact,\n\n      latest_buyer_response: buyerResponse || null,\n      promise_date: latestComm?.promise_date || null,\n      promise_status: promiseStatus,\n\n      has_open_dispute: hasDispute,\n      has_open_broken_promise_exception: hasBrokenPromiseException,\n      open_exception_ids: openExceptions.map(e => e.exc_id),\n      exception_owner: openExceptions[0]?.owner || exceptionOwner,\n\n      data_warnings: dataWarnings\n    }\n  });\n}\n\nreturn output;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        928,
+        160
+      ],
+      "id": "aecd8935-73ef-49c7-867a-2fb0b763261d",
+      "name": "01_Finance_Calculation"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "sheetName": "Buyers"
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        -192
+      ],
+      "id": "fc0e8f44-63cd-49ba-9a57-7aec45592b2c",
+      "name": "03_Extract_Buyers"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "sheetName": "Settings"
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        -384
+      ],
+      "id": "67bc264a-6355-4a86-b4f8-d898f05cc7ea",
+      "name": "02_Extract_Settings"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "sheetName": "Payments"
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        192
+      ],
+      "id": "6afc05c7-d97b-499d-afdc-439049c0ab1c",
+      "name": "05_Extract_Payments"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "sheetName": "Invoices"
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        0
+      ],
+      "id": "fdd87c1a-d2ba-487c-bd86-86bf59bc8801",
+      "name": "04_Extract_Invoices"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "sheetName": "Comm_History"
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        384
+      ],
+      "id": "32f69619-3c97-4300-b835-5b04ff688237",
+      "name": "06_Extract_Comm_History"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "sheetName": "Exceptions"
+        }
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1.2,
+      "position": [
+        272,
+        576
+      ],
+      "id": "efcbdd15-0126-4532-9c53-72a1f0a733e1",
+      "name": "07_Extract_Exceptions"
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst S = v => (v === undefined || v === null) ? '' : String(v).trim();\n\nconst NUM = v => {\n  const raw = S(v).replace(/,/g, '');\n  const n = Number(raw);\n  return raw !== '' && Number.isFinite(n) ? n : NaN;\n};\n\nconst isoOk = s => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return false;\n  const d = new Date(s + 'T00:00:00Z');\n  return !Number.isNaN(d.getTime()) &&\n    d.toISOString().slice(0, 10) === s;\n};\n\nconst nonEmptyRows = name =>\n  $(name).all()\n    .map(i => i.json)\n    .filter(r => r && Object.keys(r).some(k => S(r[k]) !== ''));\n\n// 1. Read and validate Settings\nconst settingsRows = nonEmptyRows('02_Extract_Settings');\nconst settings = {};\n\nfor (const row of settingsRows) {\n  settings[S(row.key)] = S(row.value);\n}\n\nconst asOfDate = S(settings.as_of_date);\n\nif (!isoOk(asOfDate)) {\n  throw new Error('Decision Engine: Settings.as_of_date is missing or invalid.');\n}\n\nconst moments = S(settings.reminder_moments)\n  .split(',')\n  .map(x => x.trim())\n  .filter(Boolean)\n  .map(x => {\n    const [name, offsetText] = x.split(':');\n    return { name: S(name), offset: Number(offsetText) };\n  })\n  .filter(x => x.name && Number.isFinite(x.offset))\n  .sort((a, b) => a.offset - b.offset);\n\nif (!moments.length) {\n  throw new Error('Decision Engine: no valid reminder moments found.');\n}\n\nconst recentContactDays =\n  Number(settings.recent_contact_days || 3);\n\nconst keyAccountOffset =\n  Number(settings.key_account_review_offset || 21);\n\n// 2. Read reference data\nconst buyers = new Map(\n  nonEmptyRows('03_Extract_Buyers')\n    .map(b => [S(b.buyer_id), b])\n);\n\nconst exceptionsByInvoice = new Map();\n\nfor (const e of nonEmptyRows('07_Extract_Exceptions')) {\n  if (S(e.status).toUpperCase() !== 'OPEN') continue;\n\n  const id = S(e.invoice_id);\n  if (!id) continue;\n\n  if (!exceptionsByInvoice.has(id)) {\n    exceptionsByInvoice.set(id, []);\n  }\n\n  exceptionsByInvoice.get(id).push(e);\n}\n\n// 3. Read Action_Queue and build duplicate-prevention index\nconst CONSUMED = new Set([\n  'PENDING_DRAFT',\n  'PENDING_APPROVAL',\n  'APPROVED',\n  'SENT',\n  'REJECTED'\n]);\n\nconst consumedKeys = new Set();\n\nfor (const q of nonEmptyRows('08_Extract_Action_Queue')) {\n  if (!CONSUMED.has(S(q.status).toUpperCase())) continue;\n\n  const key = S(q.action_key) ||\n    (S(q.invoice_id) && S(q.reminder_moment)\n      ? `${S(q.invoice_id)}|${S(q.reminder_moment)}`\n      : '');\n\n  if (key) consumedKeys.add(key);\n}\n\n// 4. Draft style helper\nconst styleFor = (moment, buyer) =>\n  moment.offset < 0\n    ? 'PRE_DUE_COURTESY'\n    : moment.offset === 0\n      ? 'DUE_DAY_COURTESY'\n      : S(buyer.segment) === 'RELIABLE'\n        ? 'WARM_CHECKIN'\n        : S(buyer.segment) === 'HABITUAL_LATE'\n          ? 'COMMITTED_DATE_REQUEST'\n          : 'NEUTRAL_FOLLOWUP';\n\n// 5. Process invoice records\nconst invoices = $input.all().map(item => item.json);\nconst runAt = new Date().toISOString();\n\nreturn invoices.map((invoice, index) => {\n  const invoiceId =\n    S(invoice.invoice_id) || `NO-ID-ROW-${index + 1}`;\n\n  const buyerId = S(invoice.buyer_id);\n  const buyer = buyers.get(buyerId) || {};\n\n  const openExceptions =\n    exceptionsByInvoice.get(invoiceId) || [];\n\n  const exceptionTypes = openExceptions.map(\n    e => S(e.type).toUpperCase()\n  );\n\n  const outstanding = NUM(invoice.outstanding_amount);\n  const overdue = NUM(invoice.days_overdue);\n  const untilDue = NUM(invoice.days_until_due);\n\n  const daysFromDue =\n    Number.isFinite(overdue) && overdue > 0\n      ? overdue\n      : Number.isFinite(untilDue)\n        ? -untilDue\n        : NaN;\n\n  const warnings = Array.isArray(invoice.data_warnings)\n    ? invoice.data_warnings\n    : [];\n\n  let action = 'SKIP';\n  let reason = 'NOT_DUE';\n  let rule = 11;\n  let moment = null;\n  let recheckDate = '';\n  let draftStyle = '';\n\n  // P2 — Critical data validation\n  if (\n    warnings.length ||\n    invoice.finance_status === 'DATA_REVIEW' ||\n    !Number.isFinite(outstanding)\n  ) {\n    action = 'QUARANTINE';\n    reason = warnings[0] || 'DATA_REVIEW';\n    rule = 2;\n  }\n\n  // P3 — Cancelled invoice\n  else if (\n    S(invoice.invoice_status).toUpperCase() === 'CANCELLED'\n  ) {\n    action = 'SKIP';\n    reason = 'CANCELLED';\n    rule = 3;\n  }\n\n  // P4 — Paid or settled invoice\n  else if (\n    outstanding <= 0 ||\n    invoice.finance_status === 'SETTLED'\n  ) {\n    action = 'SKIP';\n    reason = 'PAID';\n    rule = 4;\n  }\n\n  // Closed or non-open invoice\n  else if (\n    invoice.finance_status === 'NOT_OPEN' ||\n    S(invoice.invoice_status).toUpperCase() !== 'OPEN'\n  ) {\n    action = 'SKIP';\n    reason = 'NOT_OPEN';\n    rule = 3;\n  }\n\n  // P5 — Unmatched payment exception\n  else if (exceptionTypes.includes('UNMATCHED_PAYMENT')) {\n    action = 'HOLD';\n    reason = 'UNMATCHED_PAYMENT';\n    rule = 5;\n  }\n\n  // P6 — Open dispute\n  else if (exceptionTypes.includes('DISPUTE')) {\n    action = 'HOLD';\n    reason = 'OPEN_DISPUTE';\n    rule = 6;\n  }\n\n  // P7 — Possible duplicate\n  else if (exceptionTypes.includes('DUPLICATE')) {\n    action = 'HOLD';\n    reason = 'POSSIBLE_DUPLICATE';\n    rule = 7;\n  }\n\n  // P8 — Broken promise\n  else if (\n    exceptionTypes.includes('BROKEN_PROMISE') ||\n    invoice.has_open_broken_promise_exception === true ||\n    invoice.promise_status === 'BROKEN_PROMISE_RECORDED'\n  ) {\n    action = 'OWNER_REVIEW';\n    reason = 'BROKEN_PROMISE';\n    rule = 8;\n  }\n\n  // Audited safeguard:\n  // Route expired promises to owner review if no exception\n  // has yet been persisted by the exception-handling process.\n  else if (invoice.promise_status === 'PROMISE_DATE_PASSED') {\n    action = 'OWNER_REVIEW';\n    reason = 'PROMISE_DATE_PASSED';\n    rule = 8;\n  }\n\n  // P9 — Any other open exception\n  else if (openExceptions.length) {\n    action = 'OWNER_REVIEW';\n    reason = `OPEN_EXCEPTION_${exceptionTypes[0] || 'UNKNOWN'}`;\n    rule = 9;\n  }\n\n  // P10 — Future or current payment promise\n  else if (\n    invoice.promise_status === 'MONITOR' &&\n    isoOk(S(invoice.promise_date)) &&\n    S(invoice.promise_date) >= asOfDate\n  ) {\n    action = 'MONITOR';\n    reason = 'FUTURE_PROMISE';\n    rule = 10;\n    recheckDate = S(invoice.promise_date);\n  }\n\n  else {\n    // P11 — Select the latest reminder moment reached\n    for (const candidate of moments) {\n      if (candidate.offset <= daysFromDue) {\n        moment = candidate;\n      }\n    }\n\n    if (!moment) {\n      action = 'SKIP';\n      reason = 'NOT_DUE';\n      rule = 11;\n    }\n\n    // P12 — Recent contact suppression\n    else if (invoice.recent_contact_suppression === true) {\n      action = 'SKIP';\n      reason = 'RECENT_CONTACT';\n      rule = 12;\n    }\n\n    // P13 — CRM verification\n    else if (\n      S(buyer.crm_status).toUpperCase() !== 'VERIFIED'\n    ) {\n      action = 'OWNER_REVIEW';\n      reason = 'CRM_UNVERIFIED';\n      rule = 13;\n    }\n\n    else {\n      const idemKey = `${invoiceId}|${moment.name}`;\n\n      // P14 — Duplicate prevention\n      if (consumedKeys.has(idemKey)) {\n        action = 'SKIP';\n        reason = 'ALREADY_ACTIONED';\n        rule = 14;\n      }\n\n      // P15 — Internal escalation\n      else if (moment.name.startsWith('ESCALATE')) {\n        action = 'OWNER_REVIEW';\n        reason = 'ESCALATION_THRESHOLD';\n        rule = 15;\n      }\n\n      // P15 — High-importance buyer review\n      else if (\n        S(buyer.importance).toUpperCase() === 'HIGH' &&\n        moment.offset >= keyAccountOffset\n      ) {\n        action = 'OWNER_REVIEW';\n        reason = 'KEY_ACCOUNT_REVIEW';\n        rule = 15;\n      }\n\n      // P16 — Draft for human approval only\n      else {\n        action = 'SEND_FOR_APPROVAL';\n        reason = 'REMINDER_DUE';\n        rule = 16;\n        draftStyle = styleFor(moment, buyer);\n      }\n    }\n  }\n\n  // 6. Map canonical actions to the existing workflow fields\n  let decision = 'NO_ACTION';\n  let proposedAction = 'NO_ACTION';\n  let priority = 'LOW';\n  let requiresOwnerApproval = false;\n\n  if (action === 'QUARANTINE') {\n    decision = 'QUARANTINE';\n    proposedAction = 'DATA_REVIEW';\n    priority = 'HIGH';\n  }\n\n  else if (action === 'HOLD') {\n    decision = 'HOLD_DISPUTE';\n    proposedAction = 'OWNER_REVIEW';\n    priority = 'HIGH';\n    requiresOwnerApproval = true;\n  }\n\n  else if (action === 'OWNER_REVIEW') {\n    decision = 'OWNER_REVIEW';\n    proposedAction = 'OWNER_REVIEW';\n    priority = 'HIGH';\n    requiresOwnerApproval = true;\n  }\n\n  else if (action === 'MONITOR') {\n    decision = 'MONITOR';\n    proposedAction = 'MONITOR_PROMISE';\n  }\n\n  else if (action === 'SEND_FOR_APPROVAL') {\n    decision = 'DRAFT_FOR_APPROVAL';\n    proposedAction = 'PREPARE_REMINDER';\n\n    priority = moment && moment.offset >= 21\n      ? 'HIGH'\n      : moment && moment.offset >= 7\n        ? 'MEDIUM'\n        : 'LOW';\n\n    requiresOwnerApproval = true;\n  }\n\n  const idemKey =\n    moment && ['SEND_FOR_APPROVAL', 'OWNER_REVIEW'].includes(action)\n      ? `${invoiceId}|${moment.name}`\n      : '';\n\n  // 7. Return both canonical contract fields and\n  //    compatibility fields used by existing downstream nodes\n  return {\n    json: {\n      ...invoice,\n\n      decision_key: `${invoiceId}|${asOfDate}`,\n      as_of_date: asOfDate,\n\n      action,\n      reason_code: reason,\n      priority_rule: `P${rule}`,\n      reminder_moment: moment ? moment.name : '',\n      draft_style: draftStyle,\n\n      outstanding: Number.isFinite(outstanding)\n        ? outstanding\n        : null,\n\n      days_from_due: Number.isFinite(daysFromDue)\n        ? daysFromDue\n        : null,\n\n      aging_bucket: invoice.ageing_bucket || '',\n      recheck_date: recheckDate,\n\n      exception_ids: openExceptions\n        .map(e => S(e.exc_id))\n        .filter(Boolean)\n        .join(','),\n\n      run_at: runAt,\n      invoice_amount: invoice.invoice_amount,\n      idem_key: idemKey,\n\n      decision,\n      proposed_action: proposedAction,\n      decision_reason: reason,\n      priority,\n      reminder_stage: moment ? moment.name : null,\n\n      requires_owner_approval: requiresOwnerApproval,\n      automatic_send_permitted: false,\n      decision_engine_version: '2.0-adapted'\n    }\n  };\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1168,
+        160
+      ],
+      "id": "093984fc-ad51-4a00-aac5-109047dad532",
+      "name": "02_Daily_Decision_Engine"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// NODE: 03_Owner_Approval_Queue\n// Mode: Run Once for All Items\n\nconst records = $input.all();\n\nconst approvalQueue = records\n  .filter(item => {\n    const r = item.json;\n    return (\n      r.status === 'PENDING_DRAFT' &&\n      r.action_key &&\n      r.invoice_id &&\n      r.buyer_id\n    );\n  })\n  .map(item => {\n    const record = item.json;\n\n    const isReminder = Boolean(record.reminder_moment);\n\n    return {\n      json: {\n        ...record,\n        approval_status: 'PENDING',\n        approval_required: true,\n        approval_type: isReminder\n          ? 'REMINDER_DRAFT'\n          : 'OWNER_REVIEW',\n        buyer_draft_permitted: isReminder,\n        owner_notification_ready: true,\n        buyer_email_send_permitted: false\n      }\n    };\n  });\n\nreturn approvalQueue;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        720
+      ],
+      "id": "504966b7-cd5b-48b9-8406-b390c3f78b15",
+      "name": "03_Owner_Approval_Queue"
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE: 04_Owner_Notification_Payload\n// Mode: Run Once for All Items\n// Purpose: Prepare owner approval notifications\n// Preserve all fields needed by downstream approval,\n// audit, buyer reminder and reporting nodes.\n\nconst S = v =>\n  v === undefined || v === null ? '' : String(v).trim();\n\nconst isTrue = v =>\n  v === true || String(v).toLowerCase() === 'true';\n\nconst parseFacts = value => {\n  if (value && typeof value === 'object') return value;\n\n  if (typeof value === 'string' && value.trim()) {\n    try {\n      return JSON.parse(value);\n    } catch (e) {\n      return {};\n    }\n  }\n\n  return {};\n};\n\n// Read owner email from Settings\nconst settingsRows = $('02_Extract_Settings')\n  .all()\n  .map(item => item.json);\n\nconst ownerEmail =\n  settingsRows.find(row => S(row.key) === 'owner_email')?.value || '';\n\nconst records = $input.all();\n\nreturn records.map(item => {\n\n  const original = item.json || {};\n  const facts = parseFacts(original.facts_json);\n\n  // Preserve all original fields and recover nested CRM facts.\n  const r = { ...facts, ...original };\n\n  const invoiceId = S(r.invoice_id);\n  const buyerName = S(r.buyer_name);\n  const buyerId = S(r.buyer_id);\n  const contactName = S(r.contact_name);\n  const contactEmail = S(r.contact_email);\n\n  const buyerDraft = S(r.buyer_draft || r.body);\n\n  const isReminder =\n    S(r.approval_type) === 'REMINDER_DRAFT';\n\n  const amount = Number(r.outstanding_amount ?? r.amount_due ?? 0);\n\n  const amountText = new Intl.NumberFormat('en-IN', {\n    style: 'currency',\n    currency: r.currency || 'INR',\n    maximumFractionDigits: 2\n  }).format(Number.isFinite(amount) ? amount : 0);\n\n  // Owner notification subject\n  const ownerSubject = isReminder\n    ? `[DueDay Draft Approval] ${invoiceId} - ${buyerName}`\n    : `[DueDay Owner Review] ${invoiceId} - ${buyerName}`;\n\n  // Owner notification summary\n  const summary = [\n    `Invoice: ${invoiceId}`,\n    `Buyer: ${buyerName} (${buyerId})`,\n    `Contact: ${contactName}`,\n    `Outstanding amount: ${amountText}`,\n    `Days overdue: ${r.days_overdue ?? 'Not available'}`,\n    `Ageing bucket: ${r.ageing_bucket || 'Not available'}`,\n    `Decision: ${r.decision || 'Not available'}`,\n    `Proposed action: ${r.proposed_action || 'Not available'}`,\n    `Reason: ${r.decision_reason || 'Not available'}`,\n  `Reminder stage: ${r.reminder_stage || r.reminder_moment || 'Not applicable'}`,\n    `Approval type: ${r.approval_type}`,\n    `Approval status: PENDING`\n  ].join('\\n');\n\n  const reviewSection = isReminder\n    ? [\n        'BUYER MESSAGE — REVIEW BEFORE APPROVAL',\n        '',\n        buyerDraft || 'No buyer draft generated. Do not approve.',\n        '',\n        'Please verify the message and invoice details before approving.'\n      ].join('\\n')\n    : [\n        'INTERNAL OWNER REVIEW',\n        '',\n        r.internal_review_note ||\n          r.decision_reason ||\n          'Owner review required.',\n        '',\n        'This record is not eligible for routine buyer communication.'\n      ].join('\\n');\n\n  const ownerBody = [\n    'DueDay has identified an invoice requiring your attention.',\n    '',\n    summary,\n    '',\n    reviewSection,\n    '',\n    'No buyer email will be sent automatically.',\n    'Explicit owner approval is required before any buyer communication.'\n  ].join('\\n');\n\n  const buyerHtml = S(r.buyer_email_html);\n  const ownerHtml = isReminder && buyerHtml\n    ? '<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#14171F;\">'\n      + '<p>DueDay has identified an invoice requiring your attention.</p>'\n      + '<p>' + summary.split('\\n').join('<br>') + '</p>'\n      + '<p><strong>BUYER EMAIL PREVIEW — this is exactly what ' + contactName + ' will receive:</strong></p></div>'\n      + buyerHtml\n      + '<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#14171F;\"><p>Please verify the message and invoice details before approving.</p>'\n      + '<p>No buyer email will be sent automatically.<br>Explicit owner approval is required before any buyer communication.</p></div>'\n    : '';\n\n  // Preserve the original record for downstream processing.\n  return {\n    json: {\n      ...r,\n\n      invoice_id: invoiceId,\n      buyer_id: buyerId,\n      buyer_name: buyerName,\n\n      contact_name: contactName,\n      contact_email: contactEmail,\n\n      // Owner notification fields\n      owner_email: S(ownerEmail || r.owner_email),\n      email_subject: ownerSubject,\n      email_body: ownerBody,\n      owner_email_html: ownerHtml,\n      buyer_email_html: buyerHtml,\n\n      // Separate buyer email fields\n      buyer_email_subject:\n        S(r.buyer_email_subject || r.subject) ||\n        `Payment reminder - Invoice ${invoiceId}`,\n\n      buyer_email_body: buyerDraft,\n      buyer_draft: buyerDraft,\n\n      draft_type: S(r.draft_type) || 'INTERNAL_REVIEW',\n      internal_review_note: S(r.internal_review_note),\n\n      buyer_draft_permitted:\n        isReminder &&\n        isTrue(r.buyer_draft_permitted) &&\n        buyerDraft.length > 0,\n\n      approval_type: r.approval_type,\n      approval_required: true,\n      requires_owner_approval: true,\n      approval_status: 'PENDING',\n\n      owner_notification_ready: Boolean(\n        S(ownerEmail || r.owner_email)\n      ),\n\n      owner_approved: false,\n\n      // Safety: never permit sending before approval.\n      buyer_email_send_permitted: false,\n\n      approval_recorded_at: '',\n      sent_at: '',\n      message_ref: '',\n\n      facts_json: typeof original.facts_json === 'string'\n        ? original.facts_json\n        : JSON.stringify(facts)\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1840,
+        80
+      ],
+      "id": "f4810552-ea99-4342-b37e-d418866ef435",
+      "name": "04_Owner_Notification_Payload"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e71bf788-57ae-4cb4-94f7-b37f4b4b579a",
+              "name": "approval_status",
+              "value": "APPROVED",
+              "type": "string"
+            },
+            {
+              "id": "9b5bb7f9-aadd-4010-91b2-af78dc5fbc98",
+              "name": "approval_timestamp",
+              "value": "={{ $now.toISO() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3536,
+        -560
+      ],
+      "id": "9e5eab41-3b04-4901-9579-9848ccd234e6",
+      "name": "05A_Set_Approval_Status_APPROVED"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "8366baa6-28ac-40bc-92fe-556b3c73769c",
+              "name": "approval_status",
+              "value": "REJECTED",
+              "type": "string"
+            },
+            {
+              "id": "e0f41adf-d954-45d5-aa3c-55afdb8227ca",
+              "name": "approval_timestamp",
+              "value": "={{ $now.toISO() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3776,
+        608
+      ],
+      "id": "b0f68a39-abc3-43ed-bec3-12e8e65cb397",
+      "name": "05B_Set_Approval_Status_REJECTED"
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE: 06A_Record_Approved_Activity (Run Once for All Items)\n// Reads the decision from \"Check Owner Decision\" (Code B has already validated it).\nconst d = $('Check Owner Decision').first().json;\nconst now = new Date().toISOString();\nreturn [{ json: {\n  invoice_id: d.invoice_id,\n  buyer_id: d.buyer_id,\n  action_key: d.action_key,\n  activity_type: 'OWNER_APPROVAL',\n  approval_status: 'APPROVED',\n  owner_approved: true,\n  approval_recorded_at: d.approved_at || now,\n  proposed_action: 'PREPARE_REMINDER',\n  reason: d.decision_note || '',\n  buyer_email_send_permitted: d.ok === true && d.approved === true,\n  buyer_email_subject: d.subject,\n  buyer_email_body: d.body,\n  html: d.html,\n  send_to: d.send_to\n} }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4176,
+        -320
+      ],
+      "id": "c01ded91-2a61-4541-84ab-7eaeb6693b0e",
+      "name": "06A_Record_Approved_Activity"
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE: 06B_Record_Rejected_Activity (Run Once for All Items)\n// Reads the decision from \"Check Owner Decision\".\nconst d = $('Check Owner Decision').first().json;\nreturn [{ json: {\n  invoice_id: d.invoice_id,\n  buyer_id: d.buyer_id,\n  action_key: d.action_key,\n  activity_type: 'OWNER_APPROVAL',\n  approval_status: 'REJECTED',\n  owner_approved: false,\n  approval_recorded_at: d.approved_at || new Date().toISOString(),\n  proposed_action: 'PREPARE_REMINDER',\n  reason: d.decision_note || '',\n  buyer_email_send_permitted: false\n} }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4528,
+        608
+      ],
+      "id": "917937fe-c1ab-43e5-a160-9385f5d96c14",
+      "name": "06B_Record_Rejected_Activity"
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE: 03A_Buyer_Draft_Generation\n// Mode: Run Once for All Items\n// Purpose: Generate guarded buyer reminder drafts\n// Email sending is NEVER permitted in this node.\n\nconst S = v =>\n  v === undefined || v === null ? '' : String(v).trim();\n\nconst isTrue = v =>\n  v === true || String(v).toLowerCase() === 'true';\n\nconst isFalse = v =>\n  v === false || String(v).toLowerCase() === 'false';\n\nconst number = v => {\n  if (v === undefined || v === null || S(v) === '') return NaN;\n  const n = Number(String(v).replace(/[₹,\\s]/g, ''));\n  return Number.isFinite(n) ? n : NaN;\n};\n\nconst parseFacts = value => {\n  if (value && typeof value === 'object') return value;\n\n  if (typeof value === 'string' && value.trim()) {\n    try {\n      return JSON.parse(value);\n    } catch (e) {\n      return {};\n    }\n  }\n\n  return {};\n};\n\nconst formatINR = value =>\n  '₹' + Math.round(value).toLocaleString('en-IN');\n\nconst now = new Date().toISOString();\n\n// ---- DueDay HTML reminder card (email-safe: tables + inline styles) ----\nconst esc = v => S(v)\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;');\n\nconst fmtDateText = s => {\n  const v = S(s).slice(0, 10);\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return S(s);\n  const m = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];\n  return `${v.slice(8, 10)} ${m[Number(v.slice(5, 7)) - 1]} ${v.slice(0, 4)}`;\n};\n\nconst daysFromDue = (due, asOf) => {\n  const d = new Date(S(due).slice(0, 10) + 'T00:00:00Z');\n  const a = new Date(S(asOf).slice(0, 10) + 'T00:00:00Z');\n  if (Number.isNaN(d.getTime()) || Number.isNaN(a.getTime())) return NaN;\n  return Math.floor((a - d) / 86400000);\n};\n\nfunction buildReminderHtml(p) {\n  const overdue = p.days > 0;\n  const status = overdue\n    ? `${p.days} day${p.days === 1 ? '' : 's'} overdue`\n    : p.days === 0 ? 'Due today'\n    : Number.isFinite(p.days) ? `Due in ${-p.days} day${p.days === -1 ? '' : 's'}` : 'Payment due';\n  const sFg = overdue ? '#A3420A' : '#1D3C99';\n  const sBg = overdue ? '#FDEBDD' : '#E3EAFB';\n  const initials = S(p.supplier).split(/\\s+/).filter(Boolean).slice(0, 2)\n    .map(w => w[0].toUpperCase()).join('') || 'DD';\n\n  const tile = (label, value, big, fg, bg) =>\n    `<td width=\"25%\" style=\"padding:0 3px;\"><div style=\"background:${bg || '#F5F6F9'};border-radius:10px;padding:12px;\">` +\n    `<div style=\"font-size:10px;font-weight:bold;letter-spacing:1px;text-transform:uppercase;color:${fg || '#5B6170'};\">${label}</div>` +\n    `<div style=\"font-size:${big ? 16 : 14}px;font-weight:bold;color:${fg || '#14171F'};padding-top:4px;\">${value}</div></div></td>`;\n\n  const payBlock = p.link\n    ? `<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\" bgcolor=\"#2952CC\" style=\"border-radius:10px;\">` +\n      `<a href=\"${esc(p.link)}\" target=\"_blank\" style=\"display:block;padding:16px 0;font-size:17px;font-weight:bold;color:#FFFFFF;text-decoration:none;\">Pay ${esc(p.amount)} now &rarr;</a>` +\n      `</td></tr></table><div style=\"font-size:12px;color:#5B6170;padding-top:8px;\">UPI &middot; Card &middot; Net Banking</div>`\n    : `<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td align=\"center\" bgcolor=\"#2952CC\" style=\"border-radius:10px;\">` +\n      `<a href=\"#\" style=\"display:block;padding:16px 0;font-size:17px;font-weight:bold;color:#FFFFFF;text-decoration:none;\">Payment Link &rarr;</a>` +\n      `</td></tr></table><div style=\"font-size:12px;color:#5B6170;padding-top:8px;\">UPI &middot; Card &middot; Net Banking</div>`;\n\n  return `<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"background:#F3F4F7;padding:24px 0;font-family:Arial,Helvetica,sans-serif;\"><tr><td align=\"center\">` +\n  `<table role=\"presentation\" width=\"600\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:600px;max-width:100%;background:#FFFFFF;border-radius:16px;\">` +\n  `<tr><td style=\"padding:28px 32px 8px 32px;\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr>` +\n  `<td width=\"48\" valign=\"middle\"><div style=\"width:44px;height:44px;line-height:44px;border-radius:10px;background:#14171F;color:#FFFFFF;font-weight:bold;font-size:16px;text-align:center;\">${esc(initials)}</div></td>` +\n  `<td valign=\"middle\" style=\"padding-left:12px;\"><div style=\"font-size:16px;font-weight:bold;color:#14171F;\">${esc(p.supplier)}</div>` +\n  `<div style=\"font-size:13px;color:#5B6170;\">Payment reminder for ${esc(p.firstName)}</div></td>` +\n  `<td align=\"right\" valign=\"middle\"><span style=\"display:inline-block;font-size:13px;font-weight:bold;color:${sFg};background:${sBg};padding:6px 12px;border-radius:999px;\">${status}</span></td>` +\n  `</tr></table></td></tr>` +\n  `<tr><td style=\"padding:16px 32px 0 32px;font-size:16px;line-height:1.5;color:#14171F;\">Hi ${esc(p.firstName)}, a quick reminder about your invoice with ${esc(p.supplier)}:</td></tr>` +\n  `<tr><td style=\"padding:18px 29px 0 29px;\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr>` +\n  tile('Invoice No', esc(p.invoiceId)) + tile('Amount', esc(p.amount), true) +\n  tile('Due Date', esc(p.dueText)) + tile('Status', status, false, sFg, sBg) +\n  `</tr></table></td></tr>` +\n  `<tr><td style=\"padding:22px 32px 0 32px;\" align=\"center\">${payBlock}</td></tr>` +\n  `<tr><td style=\"padding:20px 32px 0 32px;\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr>` +\n  `<td width=\"50%\" valign=\"top\" style=\"padding-right:6px;\"><div style=\"border:1px solid #DCDFE6;border-radius:10px;padding:12px 14px;\"><div style=\"font-size:14px;font-weight:bold;color:#14171F;\">Already paid?</div><div style=\"font-size:13px;color:#4A5060;padding-top:2px;\">Reply with the UTR number and we'll update our records.</div></div></td>` +\n  `<td width=\"50%\" valign=\"top\" style=\"padding-left:6px;\"><div style=\"border:1px solid #DCDFE6;border-radius:10px;padding:12px 14px;\"><div style=\"font-size:14px;font-weight:bold;color:#14171F;\">Need more time?</div><div style=\"font-size:13px;color:#4A5060;padding-top:2px;\">Reply with a date that works for you.</div></div></td>` +\n  `</tr></table></td></tr>` +\n  `<tr><td style=\"padding:20px 32px 28px 32px;\"><div style=\"border-top:1px solid #E6E8EE;padding-top:14px;font-size:14px;line-height:1.6;color:#3A3F4B;\">` +\n  `Thanks for your continued business, ${esc(p.firstName)}.<br>Regards, <strong style=\"color:#14171F;\">${esc(p.owner)}</strong> &middot; ${esc(p.supplier)}</div></td></tr>` +\n  `</table></td></tr></table>`;\n}\n\n\n// Supplier / owner names come from the Settings sheet when not on the record.\nconst _settings = $('02_Extract_Settings').all().map(i => i.json);\nconst setting = k =>\n  S((_settings.find(x => S(x.key) === k) || {}).value);\n\nreturn $input.all().map(item => {\n\n  const original = item.json || {};\n  const facts = parseFacts(original.facts_json);\n\n  // Merge nested facts with upstream decision fields.\n  // Explicit upstream values take precedence.\n  const r = { ...facts, ...original };\n\n  const invoiceId = S(r.invoice_id);\n  const buyerName = S(r.buyer_name) || 'Customer';\n  const contactName = S(r.contact_name) || buyerName;\n\n  const amount = number(\n    r.outstanding_amount !== undefined\n      ? r.outstanding_amount\n      : r.amount_due\n  );\n\n  const validAmount = Number.isFinite(amount) && amount > 0;\n\n  // DECISION AND APPROVAL VALIDATION\n\n  const isReminder =\n    r.approval_type === 'REMINDER_DRAFT' &&\n    r.decision === 'DRAFT_FOR_APPROVAL' &&\n    r.proposed_action === 'PREPARE_REMINDER';\n\n  const blockedByDispute = isTrue(r.has_open_dispute);\n\n  const missedPromise =\n    r.promise_status === 'PROMISE_DATE_PASSED';\n\n  const recentContact =\n    isTrue(r.recent_contact_suppression);\n\n  const warnings = Array.isArray(r.data_warnings)\n    ? r.data_warnings\n    : (S(r.data_warnings) ? [S(r.data_warnings)] : []);\n\n  const hasWarnings = warnings.length > 0;\n\n  // IMPORTANT:\n  // Owner approval is mandatory for eligible reminders.\n  // Requiring approval must NOT block draft generation.\n  // Only genuine internal-review decisions are blocked.\n\n  const ownerReview =\n    r.approval_type === 'OWNER_REVIEW' ||\n    r.decision === 'OWNER_REVIEW' ||\n    r.decision === 'HOLD_DISPUTE' ||\n    r.decision === 'QUARANTINE';\n\n  const upstreamBlocked = isFalse(r.buyer_draft_permitted);\n\n  // STRICT ELIGIBILITY GATE\n\n  const eligible =\n    isReminder &&\n    validAmount &&\n    !blockedByDispute &&\n    !missedPromise &&\n    !recentContact &&\n    !hasWarnings &&\n    !ownerReview &&\n    !upstreamBlocked;\n\n  // DRAFT OR INTERNAL REVIEW\n\n  let draft = '';\n  let subject = '';\n  let rationale = '';\n  let html = '';\n  let draftType = 'INTERNAL_REVIEW';\n\n  if (ownerReview) {\n\n    rationale =\n      'Owner review required. Buyer communication is not permitted.';\n\n  } else if (blockedByDispute) {\n\n    rationale =\n      'Open dispute detected. Suppress buyer reminder and escalate for owner review.';\n\n  } else if (missedPromise) {\n\n    rationale =\n      'Payment promise date has passed. Owner review required before further contact.';\n\n  } else if (recentContact) {\n\n    rationale =\n      'Recent contact suppression applies. Do not generate another buyer reminder.';\n\n  } else if (hasWarnings) {\n\n    rationale =\n      'Data validation warnings detected. Resolve warnings before buyer communication: ' +\n      warnings.join('; ');\n\n  } else if (!validAmount) {\n\n    rationale =\n      'Outstanding amount is missing, invalid or zero. Manual review required.';\n\n  } else if (!isReminder) {\n\n    rationale =\n      'Record does not satisfy the approved buyer reminder decision criteria.';\n\n  } else if (eligible) {\n\n    draftType = 'BUYER_MESSAGE_DRAFT';\n\n    const segment = S(r.segment);\n\n    const tone =\n      segment === 'RELIABLE'\n        ? 'warm and courteous'\n        : segment === 'HABITUAL_LATE'\n          ? 'firm but respectful'\n          : 'professional and neutral';\n\n    const amountText = formatINR(amount);\n\n    const dueText = S(r.due_date_text) || S(r.due_date);\n    const daysOver = Number(r.days_overdue);\n    const timing = Number.isFinite(daysOver) && daysOver > 0\n      ? `which was due on ${dueText} and is now ${daysOver} day${daysOver === 1 ? '' : 's'} past its due date`\n      : `which is due on ${dueText}`;\n    const greeting = segment === 'RELIABLE'\n      ? 'I hope you are keeping well.'\n      : 'I hope this message finds you well.';\n\n    const firstName = contactName.split(/\\s+/)[0] || contactName;\n    subject = `${firstName}, quick reminder on Invoice ${invoiceId}`;\n\n    draft =\n`Dear ${contactName},\n\n${greeting}\n\nI am writing about invoice ${invoiceId} for ${amountText}, ${timing}.\n\nOur records show that this invoice is still outstanding as of ${S(r.as_of_text) || S(r.as_of_date) || 'the current review date'}.\n\nWe would appreciate it if you could share an update on the expected payment date.\n\nIf payment has already been made, kindly share the payment details so that we can update our records.\n\nThank you for your continued business.\n\nRegards,\n${S(r.owner_name) || setting('owner_name') || 'Accounts Team'}\n${S(r.supplier_name) || setting('supplier_name')}`;\n\n    html = buildReminderHtml({\n      firstName,\n      invoiceId,\n      amount: amountText,\n      dueText: fmtDateText(S(r.due_date)),\n      days: daysFromDue(r.due_date, r.as_of_date),\n      link: S(r.payment_link) || setting('payment_link'),\n      supplier: S(r.supplier_name) || setting('supplier_name') || 'Accounts',\n      owner: S(r.owner_name) || setting('owner_name') || 'Accounts Team'\n    });\n\n    rationale =\n      'Eligible reminder. All buyer-drafting validation checks passed. Draft generated for human approval.';\n  }\n\n  // FINAL OUTPUT: PRESERVE INPUT + POPULATE SHEET FIELDS\n\n  return {\n    json: {\n      ...original,\n\n      action_key:\n        S(original.action_key) ||\n        S(r.idem_key) ||\n        `${invoiceId}|${S(r.reminder_moment)}`,\n\n      invoice_id: invoiceId,\n      buyer_id: S(r.buyer_id),\n\n      status: original.status || 'PENDING_DRAFT',\n\n      subject: subject,\n      body: draft,\n      rationale: rationale,\n      draft_errors: '',\n\n      draft_type: draftType,\n      buyer_draft: draft,\n      buyer_email_html: html,\n      internal_review_note: eligible ? '' : rationale,\n\n      buyer_draft_permitted: eligible,\n\n      approval_required: true,\n      approval_status: 'PENDING',\n\n      owner_notification_ready: true,\n\n      // CRITICAL SAFETY CONTROL:\n      // Draft generation never authorizes email delivery.\n      buyer_email_send_permitted: false,\n\n      created_at: original.created_at || now,\n\n      facts_json: typeof original.facts_json === 'string'\n        ? original.facts_json\n        : JSON.stringify(facts)\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1904,
+        720
+      ],
+      "id": "47cffb01-ea1a-4fe5-b626-cd0c01c5b527",
+      "name": "03A_Buyer_Draft_Generation"
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// NODE: Build Queue Rows\n// Mode: Run Once for All Items\n// Source: 02_Daily_Decision_Engine\n\nconst S = v =>\n  v === undefined || v === null ? '' : String(v).trim();\n\nconst fmtDate = value => {\n  const s = S(value);\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return s;\n  const months = [\n    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',\n    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'\n  ];\n  return `${s.slice(8, 10)} ${months[Number(s.slice(5, 7)) - 1]} ${s.slice(0, 4)}`;\n};\n\nconst inr = value => {\n  const n = Number(value);\n  if (!Number.isFinite(n)) return '';\n  return '₹' + n.toLocaleString('en-IN', {\n    maximumFractionDigits: 2\n  });\n};\n\nconst now = new Date().toISOString();\n\nconst decisions = $('02_Daily_Decision_Engine').all().map(item => item.json);\n// Preserve the existing approval-queue selection rule.\nconst selected = decisions.filter(d =>\n  d.action === 'SEND_FOR_APPROVAL'\n);\n\nreturn selected.map(d => {\n\n  const facts = {\n    supplier_name: S(d.supplier_name),\n    owner_name: S(d.owner_name),\n\n    buyer_name: S(d.buyer_name),\n    contact_name: S(d.contact_name),\n    contact_email: S(d.contact_email),\n\n    segment: S(d.segment),\n    importance: S(d.importance),\n\n    invoice_id: S(d.invoice_id),\n    po_number: S(d.po_number),\n\n    amount_due: d.outstanding,\n    amount_text: inr(d.outstanding),\n    currency: S(d.currency) || 'INR',\n\n    due_date: S(d.due_date),\n    due_date_text: fmtDate(d.due_date),\n\n    as_of_date: S(d.as_of_date),\n    as_of_text: fmtDate(d.as_of_date),\n\n    days_overdue: Math.max(Number(d.days_from_due) || 0, 0),\n\n    invoice_status: S(d.invoice_status),\n    ageing_bucket: S(d.aging_bucket || d.ageing_bucket),\n\n    historical_payment_record_count:\n      d.historical_payment_record_count,\n    historical_payment_total:\n      d.historical_payment_total,\n    latest_historical_payment_date:\n      d.latest_historical_payment_date,\n    historical_average_payment_amount:\n      d.historical_average_payment_amount,\n    historical_days_delayed:\n      d.historical_days_delayed,\n\n    latest_contact_date: d.latest_contact_date,\n    days_since_latest_contact: d.days_since_latest_contact,\n    recent_contact_suppression: d.recent_contact_suppression,\n    latest_buyer_response: d.latest_buyer_response,\n\n    promise_date: d.promise_date,\n    promise_status: d.promise_status,\n\n    has_open_dispute: d.has_open_dispute,\n    has_open_broken_promise_exception:\n      d.has_open_broken_promise_exception,\n    open_exception_ids: d.open_exception_ids,\n    exception_owner: d.exception_owner,\n\n    reminder_moment: S(d.reminder_moment),\n    style: S(d.draft_style),\n\n    decision: S(d.decision),\n    decision_reason: S(d.decision_reason),\n    proposed_action: S(d.proposed_action)\n  };\n\n  return {\n    json: {\n      action_key: S(d.idem_key),\n      invoice_id: S(d.invoice_id),\n      buyer_id: S(d.buyer_id),\n\n      reminder_moment: S(d.reminder_moment),\n      draft_style: S(d.draft_style),\n\n      status: 'PENDING_DRAFT',\n      facts_json: JSON.stringify(facts),\n\n      subject: '',\n      body: '',\n      rationale: '',\n      draft_errors: '',\n\n      created_at: now,\n      approver: '',\n      approved_at: '',\n      decision_note: '',\n      sent_at: '',\n      message_ref: ''\n    }\n  };\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1248,
+        720
+      ],
+      "id": "f4d1abd9-677c-48f8-a487-d2361c7361c2",
+      "name": "Build Queue Rows"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "7d90d7d4-785e-4afc-8ab5-d2bc3a3994fc",
+              "leftValue": "={{ $('Check Owner Decision').item.json.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "f1699425-3624-44d5-bb9d-06edaf538770",
+              "leftValue": "={{ $('Check Owner Decision').item.json.allowed_recipients }}",
+              "rightValue": "={{ $('Check Owner Decision').item.json.send_to }}",
+              "operator": {
+                "type": "string",
+                "operation": "contains"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        4016,
+        -736
+      ],
+      "id": "ece9cf3f-b1b2-4d69-8556-db85d9df6141",
+      "name": "07_Buyer_Reminder_Send_Gate"
+    },
+    {
+      "parameters": {
+        "fromEmail": "udyamshakti.genaihackathon@gmail.com",
+        "toEmail": "={{ $('Check Owner Decision').item.json.send_to }}",
+        "subject": "={{ $('Check Owner Decision').item.json.subject }}",
+        "html": "={{ $('Check Owner Decision').item.json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        4368,
+        -752
+      ],
+      "id": "fa7b8895-a565-469e-8c9a-383922039ed9",
+      "name": "08_Send_Buyer_Reminder",
+      "webhookId": "ea6358e8-1a9e-49e9-8b21-f8b7d63b1492",
+      "credentials": {
+        "smtp": {
+          "id": "SsR6zyVamtfgWspW",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 256792097,
+          "mode": "list",
+          "cachedResultName": "Decisions",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=256792097"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "decision_key": "={{$json.decision_key}}",
+            "as_of_date": "={{$json.as_of_date}}",
+            "invoice_id": "={{$json.invoice_id}}",
+            "buyer_id": "={{$json.buyer_id}}",
+            "action": "={{$json.action}}",
+            "idem_key": "={{$json.decision_key}}",
+            "invoice_amount": "={{$json.invoice_amount}}",
+            "run_at": "={{$json.run_at}}",
+            "exception_ids": "={{$json.exception_ids}}",
+            "recheck_date": "=",
+            "aging_bucket": "={{ $json.ageing_bucket }}",
+            "days_from_due": "={{ $json.days_overdue }}",
+            "outstanding": "={{ $json.outstanding_amount }}",
+            "draft_style": "={{$json.draft_style}}",
+            "reminder_moment": "={{$json.reminder_moment}}",
+            "priority_rule": "={{$json.priority_rule}}",
+            "reason_code": "={{$json.reason_code}}"
+          },
+          "matchingColumns": [
+            "decision_key"
+          ],
+          "schema": [
+            {
+              "id": "decision_key",
+              "displayName": "decision_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "as_of_date",
+              "displayName": "as_of_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "action",
+              "displayName": "action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reason_code",
+              "displayName": "reason_code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "priority_rule",
+              "displayName": "priority_rule",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "reminder_moment",
+              "displayName": "reminder_moment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "draft_style",
+              "displayName": "draft_style",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "outstanding",
+              "displayName": "outstanding",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "days_from_due",
+              "displayName": "days_from_due",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "aging_bucket",
+              "displayName": "aging_bucket",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "recheck_date",
+              "displayName": "recheck_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "exception_ids",
+              "displayName": "exception_ids",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "run_at",
+              "displayName": "run_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "invoice_amount",
+              "displayName": "invoice_amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "idem_key",
+              "displayName": "idem_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1424,
+        160
+      ],
+      "id": "06b893f1-0afb-4073-aaf8-4c29637a5350",
+      "name": "02A_Write_Decisions_To_Sheet",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// NODE: 09_Weekly_Cash_Summary (Run Once for All Items)\n// Read-only. Output matches the Dashboard_Snapshot sheet columns.\nconst S = v => v == null ? '' : String(v).trim();\nconst n = v => Number.isFinite(Number(v)) ? Number(v) : 0;\nconst inr = v => '₹' + Math.round(v).toLocaleString('en-IN');\nconst rows = $('02_Daily_Decision_Engine').all().map(i => i.json);\nconst sum = a => a.reduce((t, r) => t + n(r.outstanding), 0);\nconst days = r => (r.days_from_due === null || r.days_from_due === '' || r.days_from_due === undefined)\n  ? null : Number(r.days_from_due);\n\nconst open = rows.filter(r => n(r.outstanding) > 0);\nconst inBand = (lo, hi) => sum(open.filter(r => {\n  const d = days(r); return d !== null && Number.isFinite(d) && d >= lo && d <= hi;\n}));\n\nconst a = {\n  not_due: sum(open.filter(r => { const d = days(r); return d !== null && d < 0; })),\n  due_today: inBand(0, 0),\n  d1_30: inBand(1, 30),\n  d31_60: inBand(31, 60),\n  d61_90: inBand(61, 90),\n  d91_180: inBand(91, 180),\n  over_180: inBand(181, 100000)\n};\n\nconst total = sum(open);\nconst overdue = a.d1_30 + a.d31_60 + a.d61_90 + a.d91_180 + a.over_180;\nconst bucketTotal = a.not_due + a.due_today + overdue;\nconst count = x => rows.filter(r => S(r.action) === x).length;\n\nconst top = open\n  .slice()\n  .sort((x, y) => n(y.outstanding) - n(x.outstanding))\n  .slice(0, 5)\n  .map(r => `${S(r.invoice_id)} (${S(r.buyer_name) || S(r.buyer_id)}): ${inr(n(r.outstanding))}`)\n  .join(' | ');\n\nreturn [{\n  json: {\n    as_of_date: S(rows[0]?.as_of_date),\n    total_outstanding: Math.round(total * 100) / 100,\n    total_overdue: Math.round(overdue * 100) / 100,\n    overdue_share_pct: total ? Math.round((overdue / total) * 1000) / 10 : 0,\n    aging_not_due: a.not_due,\n    aging_due_today: a.due_today,\n    aging_1_30: a.d1_30,\n    aging_31_60: a.d31_60,\n    aging_61_90: a.d61_90,\n    aging_91_180: a.d91_180,\n    aging_over_180: a.over_180,\n    cnt_send_for_approval: count('SEND_FOR_APPROVAL'),\n    cnt_hold: count('HOLD'),\n    cnt_owner_review: count('OWNER_REVIEW'),\n    cnt_monitor: count('MONITOR'),\n    cnt_skip: count('SKIP'),\n    cnt_quarantine: count('QUARANTINE'),\n    cnt_paid: rows.filter(r => n(r.outstanding) <= 0).length,\n    cnt_disputed: rows.filter(r => String(r.has_open_dispute).toLowerCase() === 'true').length,\n    quarantined_face_value: rows\n      .filter(r => S(r.action) === 'QUARANTINE')\n      .reduce((t, r) => t + n(r.invoice_amount), 0),\n    top_exposures: top,\n    reconciles: Math.abs(bucketTotal - total) < 0.01 ? 'TRUE' : 'FALSE',\n    run_at: new Date().toISOString()\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1184,
+        -432
+      ],
+      "id": "6a4a4a6c-540d-4a67-9540-78c6cc2f63f7",
+      "name": "09_Weekly_Cash_Summary"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        272,
+        768
+      ],
+      "id": "1bd16bbf-f97a-4529-b79f-980471f78636",
+      "name": "08_Extract_Action_Queue",
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "fromEmail": "udyamshakti.genaihackathon@gmail.com",
+        "toEmail": "udyamshakti.genaihackathon@gmail.com",
+        "subject": "=[DueDay] Weekly cash summary - {{ $json.as_of_date }}",
+        "html": "=<b>DueDay weekly cash summary (as of {{ $json.as_of_date }})</b><br><br>Total outstanding: ₹{{ Number($json.total_outstanding).toLocaleString('en-IN') }}<br>Overdue: ₹{{ Number($json.total_overdue).toLocaleString('en-IN') }} ({{ $json.overdue_share_pct }}% of outstanding)<br><br><b>Overdue by age</b><br>1-30 days: ₹{{ Number($json.aging_1_30).toLocaleString('en-IN') }}<br>31-60 days: ₹{{ Number($json.aging_31_60).toLocaleString('en-IN') }}<br>61+ days: ₹{{ (Number($json.aging_61_90) + Number($json.aging_91_180) + Number($json.aging_over_180)).toLocaleString('en-IN') }}<br><br><b>Decisions this run</b><br>Draft for approval: {{ $json.cnt_send_for_approval }}<br>Owner review: {{ $json.cnt_owner_review }}<br>Hold: {{ $json.cnt_hold }}<br>Monitor: {{ $json.cnt_monitor }}<br>Skip: {{ $json.cnt_skip }}<br><br><b>Top exposures</b><br>{{ String($json.top_exposures).split(' | ').join('<br>') }}<br><br>DueDay recommends; the owner approves every action. This is not legal or financial advice.",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1472,
+        -528
+      ],
+      "id": "2252b772-7b46-4a40-9976-f5a3fa289862",
+      "name": "09B_Send_Weekly_Summary",
+      "webhookId": "8439f076-437c-4b9f-ba5d-906371f62174",
+      "credentials": {
+        "smtp": {
+          "id": "SsR6zyVamtfgWspW",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "DgWJcjj6s5zCuUaf",
+          "mode": "list",
+          "cachedResultName": "DueDay_Activity_Log",
+          "cachedResultUrl": "/projects/VuiIiGMNfLdN4VS6/datatables/DgWJcjj6s5zCuUaf"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "invoice_id": "={{ $json.invoice_id }}",
+            "buyer_id": "={{ $json.buyer_id }}",
+            "activity_type": "={{ $json.activity_type }}",
+            "approval_status": "={{ $json.approval_status }}",
+            "owner_approved": "={{ $json.owner_approved }}",
+            "approval_recorded_at": "={{ $json.approval_recorded_at }}",
+            "proposed_action": "={{ $json.proposed_action }}",
+            "reason": "={{ $json.reason }}",
+            "buyer_email_send_permitted": "={{ $json.buyer_email_send_permitted }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "activity_type",
+              "displayName": "activity_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "approval_status",
+              "displayName": "approval_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "owner_approved",
+              "displayName": "owner_approved",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "approval_recorded_at",
+              "displayName": "approval_recorded_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "proposed_action",
+              "displayName": "proposed_action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "buyer_email_send_permitted",
+              "displayName": "buyer_email_send_permitted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4448,
+        -320
+      ],
+      "id": "d1aff2ec-62bd-4d5b-a4bc-ccd300fec5e1",
+      "name": "Log Approval Activity",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "value": "DgWJcjj6s5zCuUaf",
+          "mode": "list",
+          "cachedResultName": "DueDay_Activity_Log",
+          "cachedResultUrl": "/projects/VuiIiGMNfLdN4VS6/datatables/DgWJcjj6s5zCuUaf"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "invoice_id": "={{ $json.invoice_id }}",
+            "buyer_id": "={{ $json.buyer_id }}",
+            "activity_type": "={{ $json.activity_type }}",
+            "approval_status": "={{ $json.approval_status }}",
+            "owner_approved": "={{ $json.owner_approved }}",
+            "approval_recorded_at": "={{ $json.approval_recorded_at }}",
+            "proposed_action": "={{ $json.proposed_action }}",
+            "reason": "={{ $json.reason }}",
+            "buyer_email_send_permitted": "={{ $json.buyer_email_send_permitted }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "activity_type",
+              "displayName": "activity_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "approval_status",
+              "displayName": "approval_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "owner_approved",
+              "displayName": "owner_approved",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "approval_recorded_at",
+              "displayName": "approval_recorded_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "proposed_action",
+              "displayName": "proposed_action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "buyer_email_send_permitted",
+              "displayName": "buyer_email_send_permitted",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        4784,
+        624
+      ],
+      "id": "fd190198-8575-4078-ab89-9c1bf84d8146",
+      "name": "Log Rejection Activity"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "d8771df7-99d8-4dba-bf03-98d49f72aaf7",
+              "leftValue": "={{ $json.approved }}",
+              "rightValue": "approve",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3456,
+        -32
+      ],
+      "id": "33faaba8-2ce2-479e-aed8-cc06ae3b04ca",
+      "name": "Owner Approved?"
+    },
+    {
+      "parameters": {
+        "fromEmail": "udyamshakti.genaihackathon@gmail.com",
+        "toEmail": "udyamshakti.genaihackathon@gmail.com",
+        "subject": "={{ $json.count || 'New' }} DueDay reminders are waiting for your approval",
+        "html": "=<p>Open DueDay to review and approve each reminder. Nothing is sent to a buyer until you approve it.</p>",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2368,
+        -48
+      ],
+      "id": "14a38180-4413-4e6b-8086-3fc4ca823bf5",
+      "name": "Send Owner Approval Email",
+      "webhookId": "ece1f161-7ef1-41a4-b8ca-2a76d58b7239",
+      "credentials": {
+        "smtp": {
+          "id": "SsR6zyVamtfgWspW",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "5d892b0d-4805-42da-b8f1-e4e6bd6673e3",
+              "leftValue": "={{ $json.owner_notification_ready }}",
+              "rightValue": "VDM-2026-110",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2112,
+        80
+      ],
+      "id": "ec5fb8b8-b0c1-4a32-977e-fe80b92b5185",
+      "name": "Owner Approval Needed?"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -176,
+        192
+      ],
+      "id": "24c42079-1bd6-444c-a4a0-5c547619e9ea",
+      "name": "Start Daily Decision Run"
+    },
+    {
+      "parameters": {
+        "fileSelector": "/files/dueday/DueDay_V4_57_Invoices_n8n_READY.xlsx",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1.1,
+      "position": [
+        48,
+        192
+      ],
+      "id": "761c47ec-7263-4215-8db1-afa5c4d4f30b",
+      "name": "Read Workbook File"
+    },
+    {
+      "parameters": {
+        "numberInputs": 7
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        576,
+        80
+      ],
+      "id": "6c871d19-dcd6-4fa9-b7d8-27c962133d49",
+      "name": "Merge Source Data"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "action_key"
+          ],
+          "schema": [
+            {
+              "id": "action_key",
+              "displayName": "action_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "reminder_moment",
+              "displayName": "reminder_moment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "draft_style",
+              "displayName": "draft_style",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "facts_json",
+              "displayName": "facts_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "subject",
+              "displayName": "subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "rationale",
+              "displayName": "rationale",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "draft_errors",
+              "displayName": "draft_errors",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "approver",
+              "displayName": "approver",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "approved_at",
+              "displayName": "approved_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "decision_note",
+              "displayName": "decision_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "message_ref",
+              "displayName": "message_ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1472,
+        720
+      ],
+      "id": "4d87c782-55ac-4528-b252-c58d2e1252bb",
+      "name": "Save Approval Queue",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "action_key": "={{ $json.action_key }}",
+            "status": "={{ $json.status }}",
+            "invoice_id": "={{ $json.invoice_id }}",
+            "subject": "={{ $json.subject }}",
+            "body": "={{ $json.body }}",
+            "rationale": "={{ $json.rationale }}",
+            "draft_errors": "={{ $json.draft_errors }}",
+            "reminder_moment": "={{ $json.reminder_moment }}",
+            "buyer_id": "={{ $json.buyer_id }}",
+            "draft_style": "={{ $json.draft_style }}",
+            "facts_json": "={{ $json.facts_json }}"
+          },
+          "matchingColumns": [
+            "action_key"
+          ],
+          "schema": [
+            {
+              "id": "action_key",
+              "displayName": "action_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "reminder_moment",
+              "displayName": "reminder_moment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "draft_style",
+              "displayName": "draft_style",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "facts_json",
+              "displayName": "facts_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "subject",
+              "displayName": "subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "rationale",
+              "displayName": "rationale",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "draft_errors",
+              "displayName": "draft_errors",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "approver",
+              "displayName": "approver",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "approved_at",
+              "displayName": "approved_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "decision_note",
+              "displayName": "decision_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "message_ref",
+              "displayName": "message_ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2064,
+        576
+      ],
+      "id": "ef3fd6d5-5691-4382-96ad-89cb24b0272b",
+      "name": "Save Buyer Drafts",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 848492249,
+          "mode": "list",
+          "cachedResultName": "Dashboard_Snapshot",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=848492249"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "as_of_date"
+          ],
+          "schema": [
+            {
+              "id": "as_of_date",
+              "displayName": "as_of_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "total_outstanding",
+              "displayName": "total_outstanding",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "total_overdue",
+              "displayName": "total_overdue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "overdue_share_pct",
+              "displayName": "overdue_share_pct",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_not_due",
+              "displayName": "aging_not_due",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_due_today",
+              "displayName": "aging_due_today",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_1_30",
+              "displayName": "aging_1_30",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_31_60",
+              "displayName": "aging_31_60",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_61_90",
+              "displayName": "aging_61_90",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_91_180",
+              "displayName": "aging_91_180",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "aging_over_180",
+              "displayName": "aging_over_180",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_send_for_approval",
+              "displayName": "cnt_send_for_approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_hold",
+              "displayName": "cnt_hold",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_owner_review",
+              "displayName": "cnt_owner_review",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_monitor",
+              "displayName": "cnt_monitor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_skip",
+              "displayName": "cnt_skip",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_quarantine",
+              "displayName": "cnt_quarantine",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_paid",
+              "displayName": "cnt_paid",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "cnt_disputed",
+              "displayName": "cnt_disputed",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "quarantined_face_value",
+              "displayName": "quarantined_face_value",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "top_exposures",
+              "displayName": "top_exposures",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "reconciles",
+              "displayName": "reconciles",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "run_at",
+              "displayName": "run_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1488,
+        -320
+      ],
+      "id": "66020fde-2279-46c3-9903-64120446f18f",
+      "name": "Write Dashboard Snapshot",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2464,
+        240
+      ],
+      "id": "62184031-7001-4ccc-b4e4-d92c21a72363",
+      "name": "Skip (no approval needed)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        3376,
+        608
+      ],
+      "id": "85319d9b-1b52-4ede-92f3-b8d4611cc519",
+      "name": "Skip (rejected)"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        3312,
+        -560
+      ],
+      "id": "8edaa574-8033-4532-8200-8be5c609ac3b",
+      "name": "Continue (approved)"
+    },
+    {
+      "parameters": {
+        "content": "## 1.READ DATA",
+        "height": 1392,
+        "width": 960,
+        "color": "#D6D9FF"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -240,
+        -432
+      ],
+      "id": "12a807ac-5b1d-4d88-9596-86cd3e0c28d8",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "content": "## 3. Weekly Summary\n",
+        "height": 432,
+        "width": 768,
+        "color": "#CFC9C9"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1072,
+        -544
+      ],
+      "id": "c79fa8cc-a92d-42ba-aa9e-fc1cbdbe3079",
+      "name": "Sticky Note1"
+    },
+    {
+      "parameters": {
+        "content": "## 2. Calculate & decide",
+        "height": 336,
+        "width": 720,
+        "color": "#CCBED5"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        864,
+        32
+      ],
+      "id": "63b5f0d5-e56d-49ec-bd9b-9cafb34506e8",
+      "name": "Sticky Note2"
+    },
+    {
+      "parameters": {
+        "content": "## 5. Owner Approval\n",
+        "height": 544,
+        "width": 880,
+        "color": "#E8E4C0"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1808,
+        -112
+      ],
+      "id": "e2a495de-df8e-406a-baa9-3af671dfce94",
+      "name": "Sticky Note4"
+    },
+    {
+      "parameters": {
+        "content": "## 7. APPROVED",
+        "height": 688,
+        "width": 1632,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3280,
+        -816
+      ],
+      "id": "4c8a9102-476b-42c1-b7b9-49bf43809c93",
+      "name": "Sticky Note5"
+    },
+    {
+      "parameters": {
+        "content": "## 7. REJECTED",
+        "height": 656,
+        "width": 1712,
+        "color": "#F0D1D1"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3376,
+        304
+      ],
+      "id": "c021532d-0628-41f1-996e-89b434437dbe",
+      "name": "Sticky Note6"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -112,
+        400
+      ],
+      "id": "e9dc884e-8564-44d5-84cd-cf463e591498",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 201319768,
+          "mode": "list",
+          "cachedResultName": "Settings",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=201319768"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2800,
+        -224
+      ],
+      "id": "a65bdf22-be90-4f38-8671-cc55ece97d28",
+      "name": "Read Settings",
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3072,
+        -240
+      ],
+      "id": "07afcd23-7f66-46e2-abec-a0d290805c43",
+      "name": "Read Action_Queue",
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== DueDay shared helpers (identical in every DueDay app node; do not edit one copy only) =====\nconst MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];\nfunction toISODate(v) {\n  if (v === null || v === undefined || v === '') return '';\n  if (typeof v === 'number') { // Google Sheets / Excel serial date\n    const d = new Date(Math.round((v - 25569) * 86400000));\n    return d.toISOString().slice(0, 10);\n  }\n  const s = String(v).trim();\n  const m = s.match(/^(\\d{4})-(\\d{2})-(\\d{2})/);\n  if (m) return `${m[1]}-${m[2]}-${m[3]}`;\n  const d = new Date(s);\n  return isNaN(d) ? '' : d.toISOString().slice(0, 10);\n}\nfunction dateText(v) {\n  const iso = toISODate(v);\n  if (!iso) return '';\n  const [y, mo, d] = iso.split('-');\n  return `${d} ${MONTHS[Number(mo) - 1]} ${y}`;\n}\nfunction istText(v) {\n  if (!v) return '';\n  const d = new Date(v);\n  if (isNaN(d)) return String(v);\n  return d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }) + ' IST';\n}\nfunction num(v) { const n = Number(String(v ?? '').replace(/[₹,\\s]/g, '')); return isFinite(n) ? n : 0; }\nfunction rupees(v) { return '₹' + Math.round(num(v)).toLocaleString('en-IN'); }\nfunction lakhs(v) { const n = num(v); return n >= 100000 ? '₹' + (n / 100000).toFixed(2) + ' L' : rupees(n); }\nfunction overdueText(days) {\n  const d = Math.round(num(days));\n  if (d > 1) return `${d} days overdue`;\n  if (d === 1) return '1 day overdue';\n  if (d === 0) return 'Due today';\n  return d === -1 ? 'Due tomorrow' : `Due in ${-d} days`;\n}\nfunction esc(s) { return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;'); }\nfunction humanize(code) { const s = String(code || '').toLowerCase().replace(/_/g, ' ').trim(); return s ? s[0].toUpperCase() + s.slice(1) : ''; }\nfunction settingsMap(rows) { const m = {}; for (const r of rows) { const k = String(r.key ?? '').trim(); if (k) m[k] = r.value ?? ''; } return m; }\nfunction safeJson(s) { try { return typeof s === 'string' ? JSON.parse(s) : (s || {}); } catch (e) { return {}; } }\nfunction firstName(full) { return String(full || '').trim().split(/\\s+/)[0] || 'there'; }\nfunction initials(name) { return String(name || '').split(/\\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join(''); }\nfunction validLink(v) { return /^https?:\\/\\/\\S+$/i.test(String(v || '').trim()) ? String(v).trim() : ''; }\nfunction normName(s) { return String(s || '').toLowerCase().replace(/[.\\s]+$/g, '').replace(/\\s+/g, ' ').trim(); }\n\n// The buyer email (\"After\" design). The app preview and the real send both use this, so what the owner approves is what the buyer gets.\nfunction buildReminderHtml({ supplier, contactName, invoiceId, amountText, dueDateText, daysOverdue, body, paymentLink }) {\n  const pill = overdueText(daysOverdue);\n  const late = num(daysOverdue) > 0;\n  const pillBg = late ? '#FCE9DF' : '#E7EEFC', pillFg = late ? '#A3410F' : '#2B50C8';\n  // Message text first, then the fact tiles, then the sign-off (thanks / regards) as in the approved design\n  const blocks = String(body || '').trim().split(/\\n\\s*\\n/);\n  let cut = blocks.length;\n  for (let i = Math.max(1, blocks.length - 3); i < blocks.length; i++) { if (/^(thank|regards|best|warm|kind|sincerely|with thanks)/i.test(blocks[i].trim())) { cut = i; break; } }\n  const para = (p) => `<p style=\"margin:0 0 14px;line-height:1.55\">${esc(p).replace(/\\n/g, '<br>')}</p>`;\n  const paras = blocks.slice(0, cut).map(para).join('');\n  const closing = blocks.slice(cut).map(para).join('');\n  const tile = (label, value, hot) => `<td style=\"padding:6px;width:25%;vertical-align:top\"><div style=\"background:${hot ? pillBg : '#F2F4F8'};border-radius:10px;padding:12px\">` +\n    `<div style=\"font-size:11px;letter-spacing:.06em;color:${hot ? pillFg : '#5B6472'};text-transform:uppercase\">${label}</div>` +\n    `<div style=\"font-size:16px;font-weight:700;color:${hot ? pillFg : '#111827'};margin-top:4px\">${esc(value)}</div></div></td>`;\n  const pay = paymentLink\n    ? `<a href=\"${esc(paymentLink)}\" style=\"display:block;background:#2B50C8;color:#fff;text-align:center;padding:14px;border-radius:10px;font-weight:700;text-decoration:none;margin:8px 0 4px\">Pay ${esc(amountText)} now &rarr;</a><div style=\"text-align:center;font-size:12px;color:#5B6472;margin-bottom:14px\">UPI · Card · Net Banking</div>`\n    : '';\n  const box = (t, s) => `<td style=\"padding:6px;width:50%;vertical-align:top\"><div style=\"border:1px solid #E3E6EC;border-radius:10px;padding:12px\"><div style=\"font-weight:700;margin-bottom:4px\">${t}</div><div style=\"font-size:13px;color:#5B6472\">${s}</div></div></td>`;\n  return `<div style=\"background:#F2F4F8;padding:24px;font-family:Inter,Segoe UI,Arial,sans-serif;color:#111827\">` +\n    `<div style=\"max-width:600px;margin:0 auto;background:#fff;border-radius:16px;padding:24px\">` +\n    `<table role=\"presentation\" width=\"100%\" style=\"border-collapse:collapse\"><tr>` +\n    `<td style=\"width:48px\"><div style=\"width:44px;height:44px;border-radius:10px;background:#111827;color:#fff;font-weight:700;text-align:center;line-height:44px\">${esc(initials(supplier))}</div></td>` +\n    `<td style=\"padding-left:10px\"><div style=\"font-weight:700\">${esc(supplier)}</div><div style=\"font-size:13px;color:#5B6472\">Payment reminder for ${esc(firstName(contactName))}</div></td>` +\n    `<td style=\"text-align:right\"><span style=\"background:${pillBg};color:${pillFg};border-radius:999px;padding:6px 12px;font-size:13px;font-weight:700\">${esc(pill)}</span></td>` +\n    `</tr></table><div style=\"height:16px\"></div>${paras}` +\n    `<table role=\"presentation\" width=\"100%\" style=\"border-collapse:collapse;margin:4px 0 8px\"><tr>` +\n    tile('Invoice no', invoiceId) + tile('Amount', amountText) + tile('Due date', dueDateText) + tile('Status', pill, true) +\n    `</tr></table>${pay}` +\n    `<table role=\"presentation\" width=\"100%\" style=\"border-collapse:collapse\"><tr>` +\n    box('Already paid?', \"Reply with the UTR number and we'll update our records.\") + box('Need more time?', 'Reply with a date that works for you.') +\n    `</tr></table>${closing ? `<div style=\"border-top:1px solid #E3E6EC;margin-top:14px;padding-top:14px\">${closing}</div>` : ''}</div></div>`;\n}\n// Generic \"Before\" reminder, shown only in the app for comparison. Never sent.\nfunction buildBeforeText({ supplier, owner, contactName, invoiceId, amount }) {\n  return `Dear ${firstName(contactName)}, your payment of Rs.${Math.round(num(amount)).toLocaleString('en-IN')} for Invoice ${invoiceId} is due. Kindly pay at the earliest. Ignore if already paid.\\n\\n– ${owner}, ${supplier}`;\n}\n// ===== end shared helpers =====\n// ===== Owner decision from the app (Code node \"Check Owner Decision\", mode: Run Once for All Items) =====\n// Input: Webhook \"Owner Decision Request\" POST /dueday/decision\n// Body: { action_key, decision: \"APPROVE\" | \"REJECT\", actor_name, note }\n// Output: one item. ok=true items go to the existing \"Owner Approved?\" node (stage 6 or 7).\n// ok=false items go straight to \"Respond to Webhook\" so the app can show the message.\nfunction rowsOf(node) {\n  try { return $(node).all().map(i => i.json).filter(r => r && Object.values(r).some(v => v !== '' && v !== null && v !== undefined)); }\n  catch (e) { return []; }\n}\nconst req = $('Owner Decision Request').first().json.body || {};\nconst S = settingsMap(rowsOf('Read Settings'));\nconst queue = rowsOf('Read Action_Queue');\nconst fail = (message) => [{ json: { ok: false, message } }];\n\nconst actionKey = String(req.action_key || '').trim();\nconst decision = String(req.decision || '').trim().toUpperCase();\nconst actor = String(req.actor_name || '').trim();\nconst note = String(req.note || '').trim();\n\nif (!actionKey) return fail('No draft was named.');\nif (!['APPROVE', 'REJECT'].includes(decision)) return fail('Decision must be Approve or Reject.');\nconst allowed = String(S.authorised_users || '').split('|').map(normName).filter(Boolean);\nif (!actor || !allowed.includes(normName(actor))) return fail(`${actor || 'This user'} is not on the approver list in Settings.authorised_users.`);\nif (decision === 'REJECT' && note.length < 5) return fail('Please give a short reason for rejecting.');\n\nconst row = queue.find(r => String(r.action_key) === actionKey);\nif (!row) return fail('This draft was not found.');\nconst status = String(row.status || '').toUpperCase();\nif (!['PENDING_DRAFT', 'PENDING_APPROVAL'].includes(status)) return fail(`This draft is already ${humanize(status).toLowerCase()}. Nothing was changed.`);\nif (!String(row.body || '').trim()) return fail('This draft has no message text yet.');\nif (String(row.draft_errors || '').trim()) return fail(`This draft failed its checks: ${row.draft_errors}`);\n\nconst f = safeJson(row.facts_json);\nconst now = new Date().toISOString();\nconst supplier = S.supplier_name || f.supplier_name || '';\nconst amountText = f.amount_text || rupees(f.amount_due);\nconst dueDateText = f.due_date_text || dateText(f.due_date);\nreturn [{ json: {\n  ok: true,\n  approved: decision === 'APPROVE',           // \"Owner Approved?\" checks this\n  decision: decision === 'APPROVE' ? 'APPROVED' : 'REJECTED',\n  action_key: actionKey, invoice_id: row.invoice_id, buyer_id: row.buyer_id,\n  approver: actor, approved_at: now, decision_note: note,\n  subject: row.subject, body: row.body,\n  contact_email: f.contact_email || '',\n  send_to: S.test_recipient_email || '',       // prototype: ALWAYS the test inbox\n  allowed_recipients: S.allowed_recipients || '',\n  html: buildReminderHtml({ supplier, contactName: f.contact_name, invoiceId: row.invoice_id, amountText, dueDateText, daysOverdue: f.days_overdue, body: row.body, paymentLink: validLink(S.payment_link) }),\n  message: decision === 'APPROVE' ? `Approved by ${actor}. Sending to the test inbox.` : `Rejected by ${actor}. Nothing was sent.`,\n} }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2832,
+        32
+      ],
+      "id": "fa630075-f771-4f36-a5b8-fd5aa307e053",
+      "name": "Check Owner Decision"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "8197f449-cc07-42b7-bd12-ac951a475d6a",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3024,
+        48
+      ],
+      "id": "9cb5e178-b732-4907-a04b-52e3d529c6f3",
+      "name": "Decision OK?"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, message: $json.message } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        3024,
+        224
+      ],
+      "id": "ca48192e-4e0c-49b2-81c9-b2afd603361e",
+      "name": "Respond Error"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "action_key": "={{ $('Check Owner Decision').item.json.action_key }}",
+            "status": "APPROVED",
+            "approver": "={{ $('Check Owner Decision').item.json.approver }}",
+            "approved_at": "={{ $('Check Owner Decision').item.json.approved_at }}",
+            "decision_note": "={{ $('Check Owner Decision').item.json.decision_note }}"
+          },
+          "matchingColumns": [
+            "action_key"
+          ],
+          "schema": [
+            {
+              "id": "action_key",
+              "displayName": "action_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "reminder_moment",
+              "displayName": "reminder_moment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "draft_style",
+              "displayName": "draft_style",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "facts_json",
+              "displayName": "facts_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "subject",
+              "displayName": "subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "rationale",
+              "displayName": "rationale",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "draft_errors",
+              "displayName": "draft_errors",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "approver",
+              "displayName": "approver",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "approved_at",
+              "displayName": "approved_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "decision_note",
+              "displayName": "decision_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "message_ref",
+              "displayName": "message_ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        3744,
+        -560
+      ],
+      "id": "50a7f1a0-ff73-4abd-8970-5f230f4cd675",
+      "name": "Mark Approved in Sheet",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "action_key": "={{ $('Check Owner Decision').item.json.action_key }}",
+            "status": "SENT",
+            "sent_at": "={{ $now.toISO() }}",
+            "message_ref": "={{ $('08_Send_Buyer_Reminder').item.json.messageId }}"
+          },
+          "matchingColumns": [
+            "action_key"
+          ],
+          "schema": [
+            {
+              "id": "action_key",
+              "displayName": "action_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "reminder_moment",
+              "displayName": "reminder_moment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "draft_style",
+              "displayName": "draft_style",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "facts_json",
+              "displayName": "facts_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "subject",
+              "displayName": "subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "rationale",
+              "displayName": "rationale",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "draft_errors",
+              "displayName": "draft_errors",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "approver",
+              "displayName": "approver",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "approved_at",
+              "displayName": "approved_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "decision_note",
+              "displayName": "decision_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "message_ref",
+              "displayName": "message_ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        4688,
+        -704
+      ],
+      "id": "8456304b-bf86-4e3f-9633-5689f9aae355",
+      "name": "Mark Sent in Sheet",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, status: 'SENT', message: $('Check Owner Decision').item.json.message } }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        4688,
+        -272
+      ],
+      "id": "e6200e40-2f09-41d3-92f1-1bc88ad5b3c0",
+      "name": "Respond Approved"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg",
+          "mode": "list",
+          "cachedResultName": "DueDay_V4_57_Invoices_n8n_READY",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1899085359,
+          "mode": "list",
+          "cachedResultName": "Action_Queue",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Ye1zE4oJtcq6a58KCScfkq_lu5ZM-aHanoTT4-5BHzg/edit#gid=1899085359"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "action_key": "={{ $('Check Owner Decision').item.json.action_key }}",
+            "status": "REJECTED",
+            "approver": "={{ $('Check Owner Decision').item.json.approver }}",
+            "approved_at": "={{ $('Check Owner Decision').item.json.approved_at }}",
+            "decision_note": "={{ $('Check Owner Decision').item.json.decision_note }}"
+          },
+          "matchingColumns": [
+            "action_key"
+          ],
+          "schema": [
+            {
+              "id": "action_key",
+              "displayName": "action_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "invoice_id",
+              "displayName": "invoice_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "buyer_id",
+              "displayName": "buyer_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "reminder_moment",
+              "displayName": "reminder_moment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "draft_style",
+              "displayName": "draft_style",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "facts_json",
+              "displayName": "facts_json",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "subject",
+              "displayName": "subject",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "rationale",
+              "displayName": "rationale",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "draft_errors",
+              "displayName": "draft_errors",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "created_at",
+              "displayName": "created_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "approver",
+              "displayName": "approver",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "approved_at",
+              "displayName": "approved_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "decision_note",
+              "displayName": "decision_note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "message_ref",
+              "displayName": "message_ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        4224,
+        608
+      ],
+      "id": "412e4440-5968-41eb-bdc0-8bde3208248f",
+      "name": "Mark Rejected in Sheet",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "GkYopKYtDhnoddDs",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, status: 'REJECTED', message: $('Check Owner Decision').item.json.message } }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        5008,
+        624
+      ],
+      "id": "c3dd0707-9977-4ff9-af23-00cf33bb5bc1",
+      "name": "Respond Rejected"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, message: 'Blocked by the send gate: the recipient is not on the allowed list. Nothing was sent.' } }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        4016,
+        -448
+      ],
+      "id": "41de89b2-12ed-4590-8862-250005abb6c9",
+      "name": "Respond BLOCKED"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dueday/decision",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        2992,
+        -528
+      ],
+      "id": "1fa08ca9-25c0-4fbc-8fe1-77af622fda73",
+      "name": "Owner Decision Request",
+      "webhookId": "c127bdee-4054-4d34-8c00-1c2182b16031",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "HLuA6Hg0TMFyAA9X",
+          "name": "DueDay API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dueday/run",
+        "authentication": "headerAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        -128,
+        16
+      ],
+      "id": "e1b6f47d-842b-4d00-b153-7b25469c71d4",
+      "name": "Run Now Request",
+      "webhookId": "07502899-d908-495b-b626-0f7813a60ec6",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "HLuA6Hg0TMFyAA9X",
+          "name": "DueDay API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## 6 Approved Send to Buyer\n",
+        "height": 1008,
+        "width": 464
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2736,
+        -576
+      ],
+      "id": "d8ece692-825a-41d6-8e6c-464aaa629767",
+      "name": "Sticky Note7"
+    },
+    {
+      "parameters": {
+        "content": "## 4.Draft the reminder",
+        "height": 464,
+        "width": 1184,
+        "color": "#C2E5D1"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1088,
+        576
+      ],
+      "id": "ecc1b1ba-f34d-4bc6-9043-aa0b442d3d8e",
+      "name": "Sticky Note3"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "01_Finance_Calculation": {
+      "main": [
+        [
+          {
+            "node": "02_Daily_Decision_Engine",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "05_Extract_Payments": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "02_Extract_Settings": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "03_Extract_Buyers": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "04_Extract_Invoices": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "07_Extract_Exceptions": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 4
+          }
+        ]
+      ]
+    },
+    "06_Extract_Comm_History": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 5
+          }
+        ]
+      ]
+    },
+    "02_Daily_Decision_Engine": {
+      "main": [
+        [
+          {
+            "node": "09_Weekly_Cash_Summary",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "02A_Write_Decisions_To_Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "03_Owner_Approval_Queue": {
+      "main": [
+        [
+          {
+            "node": "03A_Buyer_Draft_Generation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "04_Owner_Notification_Payload": {
+      "main": [
+        [
+          {
+            "node": "Owner Approval Needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "05A_Set_Approval_Status_APPROVED": {
+      "main": [
+        [
+          {
+            "node": "Mark Approved in Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "05B_Set_Approval_Status_REJECTED": {
+      "main": [
+        [
+          {
+            "node": "Mark Rejected in Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "03A_Buyer_Draft_Generation": {
+      "main": [
+        [
+          {
+            "node": "Save Buyer Drafts",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "04_Owner_Notification_Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "06A_Record_Approved_Activity": {
+      "main": [
+        [
+          {
+            "node": "Log Approval Activity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "06B_Record_Rejected_Activity": {
+      "main": [
+        [
+          {
+            "node": "Log Rejection Activity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Queue Rows": {
+      "main": [
+        [
+          {
+            "node": "Save Approval Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "07_Buyer_Reminder_Send_Gate": {
+      "main": [
+        [
+          {
+            "node": "08_Send_Buyer_Reminder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond BLOCKED",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "02A_Write_Decisions_To_Sheet": {
+      "main": [
+        [
+          {
+            "node": "Build Queue Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "09_Weekly_Cash_Summary": {
+      "main": [
+        [
+          {
+            "node": "Write Dashboard Snapshot",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "09B_Send_Weekly_Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "08_Extract_Action_Queue": {
+      "main": [
+        [
+          {
+            "node": "Merge Source Data",
+            "type": "main",
+            "index": 6
+          }
+        ]
+      ]
+    },
+    "Owner Approved?": {
+      "main": [
+        [
+          {
+            "node": "Continue (approved)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip (rejected)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Owner Approval Email": {
+      "main": [
+        []
+      ]
+    },
+    "Owner Approval Needed?": {
+      "main": [
+        [
+          {
+            "node": "Send Owner Approval Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip (no approval needed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start Daily Decision Run": {
+      "main": [
+        [
+          {
+            "node": "Read Workbook File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Workbook File": {
+      "main": [
+        [
+          {
+            "node": "04_Extract_Invoices",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "05_Extract_Payments",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "03_Extract_Buyers",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "06_Extract_Comm_History",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "07_Extract_Exceptions",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "02_Extract_Settings",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "08_Extract_Action_Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Source Data": {
+      "main": [
+        [
+          {
+            "node": "01_Finance_Calculation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Approval Queue": {
+      "main": [
+        [
+          {
+            "node": "03_Owner_Approval_Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Buyer Drafts": {
+      "main": [
+        []
+      ]
+    },
+    "Skip (rejected)": {
+      "main": [
+        [
+          {
+            "node": "05B_Set_Approval_Status_REJECTED",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Continue (approved)": {
+      "main": [
+        [
+          {
+            "node": "05A_Set_Approval_Status_APPROVED",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Read Workbook File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Action_Queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Action_Queue": {
+      "main": [
+        [
+          {
+            "node": "Check Owner Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Owner Decision": {
+      "main": [
+        [
+          {
+            "node": "Decision OK?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decision OK?": {
+      "main": [
+        [
+          {
+            "node": "Owner Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Approved in Sheet": {
+      "main": [
+        [
+          {
+            "node": "07_Buyer_Reminder_Send_Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "08_Send_Buyer_Reminder": {
+      "main": [
+        [
+          {
+            "node": "Mark Sent in Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Sent in Sheet": {
+      "main": [
+        [
+          {
+            "node": "06A_Record_Approved_Activity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Approval Activity": {
+      "main": [
+        [
+          {
+            "node": "Respond Approved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Rejected in Sheet": {
+      "main": [
+        [
+          {
+            "node": "06B_Record_Rejected_Activity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Rejection Activity": {
+      "main": [
+        [
+          {
+            "node": "Respond Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Owner Decision Request": {
+      "main": [
+        [
+          {
+            "node": "Read Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Now Request": {
+      "main": [
+        [
+          {
+            "node": "Read Workbook File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "c628c1c4-e299-45e9-a84e-1b6d018a3bf8",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "1dee34b9ef677c7916c3ae54106f5c4debbcd581d6e209f5c0119bbcc0a41f17"
+  },
+  "nodeGroups": [],
+  "id": "DpGKN4WRIEKSdmfw",
+  "tags": []
+}
